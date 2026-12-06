@@ -121,15 +121,28 @@ fn main() {
     }
     let _ = Command::new("sc").args(["start", SERVICE_NAME]).status();
 
-    // 5. Boot autostart (HKCU Run key; user can toggle it off from the tray)
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok((run, _)) =
-        hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-    {
-        let _ = run.set_value(
-            "ProjectEngage",
+    // 5. Boot autostart as a highest-privilege scheduled task: the tray UI
+    // starts elevated at logon with no UAC prompt. A HKCU Run entry would
+    // prompt for UAC on every boot because the UI needs admin rights.
+    let _ = Command::new("schtasks")
+        .args([
+            "/create",
+            "/tn",
+            "ProjectEngageUI",
+            "/tr",
             &format!("\"{INSTALL_DIR}\\ProjectEngage.exe\""),
-        );
+            "/sc",
+            "onlogon",
+            "/rl",
+            "highest",
+            "/it",
+            "/f",
+        ])
+        .status();
+    // Remove the legacy Run entry so the UI is not started twice at logon.
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((run, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
+        let _ = run.delete_value("ProjectEngage");
     }
 
     // 6. Add/Remove Programs entry

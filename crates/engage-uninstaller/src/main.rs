@@ -56,7 +56,10 @@ fn main() {
         let _ = Command::new("sc").args(&["stop", "ProjectEngage"]).status();
         let _ = Command::new("sc").args(&["delete", "ProjectEngage"]).status();
 
-        // 3. Delete Registry Run Key
+        // 3. Delete autostart scheduled task and legacy Run key
+        let _ = Command::new("schtasks")
+            .args(&["/delete", "/tn", "ProjectEngageUI", "/f"])
+            .status();
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
             let _ = key.delete_value("ProjectEngage");
