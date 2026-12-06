@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "crates/engage-ipc",
+    "crates/engage-hal",
+    "crates/engage-service",
+    "crates/engage-ui",
+    "crates/engage-uninstaller",
+]
+exclude = [
+    "crates/engage-installer",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

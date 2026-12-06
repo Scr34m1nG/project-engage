@@ -1,0 +1,231 @@
+//! Project Engage - Shared IPC Protocol and Data Structures
+
+use serde::{Deserialize, Serialize};
+
+/// Named Pipe address for Session 0 (Service) <-> Session 1 (UI) communication
+pub const PIPE_NAME: &str = r"\\.\pipe\ProjectEngageIPC";
+
+/// Default configuration path in ProgramData
+pub const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\ProjectEngage\config.json";
+
+/// Allowed charging limit percentage thresholds
+pub const VALID_LIMITS: [u8; 4] = [70, 80, 90, 100];
+
+/// Fixed hold ceiling of ECs that only expose an 80% cap (e.g. Acer).
+/// Draining below this point can never be held while AC stays attached,
+/// so a drain cycle is only worth it for limits at or above it.
+pub const EC_HOLD_CEILING_PCT: u8 = 80;
+
+/// Battery must exceed the limit by this margin before a drain cycle is worth
+/// its cost (+1 charge cycle, passes 100%), so 1% overshoot never triggers it.
+pub const DRAIN_TRIGGER_MARGIN_PCT: u8 = 2;
+
+pub fn is_valid_limit(percent: u8) -> bool {
+    VALID_LIMITS.contains(&percent)
+}
+
+/// Request commands sent from engage-ui to engage-service
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", content = "payload")]
+pub enum IpcRequest {
+    GetStatus,
+    GetTelemetry,
+    SetLimit { percent: u8 },
+    SetOneShotFull { enabled: bool },
+}
+
+impl IpcRequest {
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        let mut s = serde_json::to_string(self)?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line.trim())
+    }
+}
+
+/// Live battery current sample. Positive rate = charging, negative = discharging.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BatteryTelemetry {
+    pub rate_mw: i32,
+    pub voltage_mv: u32,
+}
+
+impl BatteryTelemetry {
+    /// Ampere = mW/mV. None when the battery reports no voltage.
+    pub fn amps(&self) -> Option<f64> {
+        if self.voltage_mv == 0 {
+            None
+        } else {
+            Some(self.rate_mw as f64 / self.voltage_mv as f64)
+        }
+    }
+
+    pub fn watts(&self) -> f64 {
+        self.rate_mw as f64 / 1000.0
+    }
+}
+
+/// Response sent from engage-service back to engage-ui
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct IpcResponse {
+    pub success: bool,
+    pub vendor: String,
+    pub model: String,
+    pub capability: String,
+    pub active_limit: u8,
+    pub previous_limit: u8,
+    pub one_shot_active: bool,
+    pub battery_percent: u8,
+    pub is_plugged_in: bool,
+    pub is_charging: bool,
+    #[serde(default)]
+    pub telemetry: Option<BatteryTelemetry>,
+    pub message: String,
+}
+
+impl IpcResponse {
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        let mut s = serde_json::to_string(self)?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line.trim())
+    }
+
+    /// Reply for cases with no known state at all (bad JSON, poisoned mutex).
+    /// Every state field is left empty rather than claiming a default limit.
+    pub fn error(msg: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            vendor: String::new(),
+            model: String::new(),
+            capability: String::new(),
+            active_limit: 0,
+            previous_limit: 0,
+            one_shot_active: false,
+            battery_percent: 0,
+            is_plugged_in: false,
+            is_charging: false,
+            telemetry: None,
+            message: msg.into(),
+        }
+    }
+}
+
+/// Persistent user configuration stored on disk
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AppConfig {
+    pub active_limit: u8,
+    pub previous_limit: u8,
+    pub one_shot_active: bool,
+    /// Drain the battery back to the limit while AC stays attached.
+    #[serde(default = "default_true")]
+    pub drain_to_threshold: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            active_limit: 80,
+            previous_limit: 80,
+            one_shot_active: false,
+            drain_to_threshold: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ipc_request_roundtrip() {
+        let req = IpcRequest::SetLimit { percent: 80 };
+        let json_line = req.to_json_line().unwrap();
+        assert!(json_line.ends_with('\n'));
+        let parsed = IpcRequest::from_json_line(&json_line).unwrap();
+        assert_eq!(req, parsed);
+    }
+
+    #[test]
+    fn test_ipc_response_roundtrip() {
+        let res = IpcResponse {
+            success: true,
+            vendor: "ASUS".to_string(),
+            model: "Zephyrus G14".to_string(),
+            capability: "NativeVariableLimit".to_string(),
+            active_limit: 80,
+            previous_limit: 80,
+            one_shot_active: false,
+            battery_percent: 79,
+            is_plugged_in: true,
+            is_charging: false,
+            telemetry: Some(BatteryTelemetry { rate_mw: -12000, voltage_mv: 16629 }),
+            message: "OK".to_string(),
+        };
+        let json_line = res.to_json_line().unwrap();
+        assert!(json_line.ends_with('\n'));
+        let parsed = IpcResponse::from_json_line(&json_line).unwrap();
+        assert_eq!(res, parsed);
+    }
+
+    #[test]
+    fn test_telemetry_conversions() {
+        let t = BatteryTelemetry { rate_mw: 23600, voltage_mv: 16629 };
+        assert!((t.watts() - 23.6).abs() < 0.001);
+        assert!((t.amps().unwrap() - 1.419).abs() < 0.002);
+        let discharging = BatteryTelemetry { rate_mw: -12000, voltage_mv: 15000 };
+        assert!(discharging.amps().unwrap() < 0.0);
+    }
+
+    #[test]
+    fn test_telemetry_zero_voltage_has_no_amps() {
+        let t = BatteryTelemetry { rate_mw: 5000, voltage_mv: 0 };
+        assert_eq!(t.amps(), None);
+        assert!((t.watts() - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_response_without_telemetry_key_parses() {
+        let json = r#"{"success":true,"vendor":"ACER","model":"X","capability":"Y","active_limit":80,"previous_limit":80,"one_shot_active":false,"battery_percent":79,"is_plugged_in":true,"is_charging":false,"message":"OK"}"#;
+        let res = IpcResponse::from_json_line(json).unwrap();
+        assert_eq!(res.telemetry, None);
+    }
+
+    #[test]
+    fn test_get_telemetry_request_roundtrip() {
+        let req = IpcRequest::GetTelemetry;
+        assert_eq!(
+            IpcRequest::from_json_line(&req.to_json_line().unwrap()).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn test_error_response_claims_no_state() {
+        let res = IpcResponse::error("boom");
+        assert!(!res.success);
+        assert_eq!(res.active_limit, 0);
+        assert!(res.telemetry.is_none());
+        assert_eq!(res.message, "boom");
+    }
+
+    #[test]
+    fn test_valid_limits() {
+        assert!(is_valid_limit(70));
+        assert!(is_valid_limit(80));
+        assert!(is_valid_limit(90));
+        assert!(is_valid_limit(100));
+        assert!(!is_valid_limit(60));
+        assert!(!is_valid_limit(85));
+    }
+}

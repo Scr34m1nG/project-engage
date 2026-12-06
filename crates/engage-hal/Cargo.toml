@@ -1,0 +1,16 @@
+[package]
+name = "engage-hal"
+version = "0.1.0"
+edition = "2021"
+description = "Project Engage - Hardware Abstraction Layer & SMBIOS Detection"
+
+[dependencies]
+winreg = "0.52"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Wmi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

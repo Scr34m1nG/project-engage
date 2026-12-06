@@ -1,0 +1,8 @@
+/target/
+/dist/
+/build-out/
+/crates/*/target/
+/*.exe
+/err.log
+/out.log
+/.superpowers/
