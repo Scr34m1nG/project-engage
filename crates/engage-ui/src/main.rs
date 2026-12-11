@@ -2,19 +2,20 @@
 //! Project Engage - Tray UI.
 //!
 //! Non-elevated client of the engage-service Windows Service: tray icon,
-//! flyout dashboard, and named-pipe IPC. The service is the only hardware
-//! writer. Normal startup never elevates, never spawns a process, and never
-//! talks to the service before the single-instance mutex is held.
+//! native-control flyout, and named-pipe IPC through the sampler thread. The
+//! service is the only hardware writer. Normal startup never elevates, never
+//! spawns a process, and never talks to the service before the single-instance
+//! mutex is held.
 
 mod autostart;
 mod flyout;
 mod ipc_client;
 mod platform;
+mod sampler;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
-use engage_ipc::{IpcRequest, IpcResponse};
+use flyout::model;
 use flyout::FlyoutWindow;
-use ipc_client::send_ipc_request_once;
 use platform::spawn::hidden_command;
 use std::env;
 use std::path::PathBuf;
@@ -30,14 +31,15 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsChild, IsDialogMessageW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, BM_CLICK, HICON, HMENU, IDI_APPLICATION,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 100;
@@ -52,13 +54,14 @@ const ID_TRAY_AUTOSTART: usize = 2005;
 const ID_TRAY_OPEN_PANEL: usize = 2006;
 const ID_TRAY_EXIT_UI: usize = 2007;
 const ID_TRAY_REPAIR_SERVICE: usize = 2008;
+const ID_TRAY_SHOW_LIVE: usize = 2009;
 
 /// Bounds the second-instance window search to 400 ms, under the 500 ms budget.
 const SECOND_INSTANCE_ATTEMPTS: u32 = 10;
 const SECOND_INSTANCE_RETRY_MS: u64 = 40;
 
-static mut TRAY_HWND: HWND = HWND(std::ptr::null_mut());
-static mut APP_INSTANCE: windows::Win32::Foundation::HMODULE = windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
+static mut APP_INSTANCE: windows::Win32::Foundation::HMODULE =
+    windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
 
 fn log_debug(msg: &str) {
     use std::io::Write;
@@ -80,10 +83,10 @@ fn chrono_lite() -> u64 {
         .unwrap_or(0)
 }
 
-/// Elevated repair path (tray menu -> "Repair service (admin)").
-/// Runs with admin rights, installs or repairs the Windows Service through the
-/// service binary (SCM API, idempotent), and exits. No tray window, no mutex,
-/// no console: the service child is spawned with CREATE_NO_WINDOW.
+/// Elevated repair path (tray menu / flyout "Repair"). Runs with admin rights,
+/// installs or repairs the Windows Service through the service binary (SCM API,
+/// idempotent), and exits. No tray window, no mutex, no console: the service
+/// child is spawned with CREATE_NO_WINDOW.
 fn run_repair() -> Result<(), String> {
     log_debug("repair mode: elevated --repair started");
 
@@ -119,12 +122,36 @@ fn run_repair() -> Result<(), String> {
     Ok(())
 }
 
+/// One elevated ShellExecuteW(runas) of this same exe with --repair, hidden.
+/// Only the explicit Repair action uses it; normal startup never elevates.
+pub(crate) fn launch_repair_elevated() {
+    unsafe {
+        if let Ok(current_exe) = env::current_exe() {
+            let exe_wide: Vec<u16> = current_exe
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let args_wide: Vec<u16> = "--repair".encode_utf16().chain(Some(0)).collect();
+            let res = ShellExecuteW(
+                HWND(std::ptr::null_mut()),
+                w!("runas"),
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR(args_wide.as_ptr()),
+                PCWSTR::null(),
+                SW_HIDE,
+            );
+            log_debug(&format!("repair ShellExecuteW(runas --repair) returned: {res:?}"));
+        }
+    }
+}
+
 /// Second instance: locate the first instance's tray window and ask it to open
 /// the panel, then exit. Bounded to 400 ms so this never hangs the launcher.
 fn signal_existing_tray_window() {
     for _ in 0..SECOND_INSTANCE_ATTEMPTS {
-        // Class-only search: a NULL window name matches any title, so this finds
-        // the first instance's tray window regardless of its text.
+        // Class-only search: the tray window keeps its product title, so
+        // discovery must not depend on the window name.
         let found = unsafe { FindWindowW(w!("EngageTrayWindowClass"), PCWSTR::null()) };
         if let Ok(hwnd) = found {
             if hwnd.0 as usize != 0 {
@@ -174,7 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     log_debug("Single instance lock acquired. Proceeding to launch UI...");
 
-    // Warm the autostart cache once at startup: WM_PAINT and the tray menu
+    // Warm the autostart cache once at startup: the flyout, menu, and tooltip
     // then read only the atomic, never the registry.
     let _ = is_autostart_enabled();
 
@@ -194,13 +221,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         WM_TASKBAR_CREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
 
-        // Use NULL parent (HWND::default()), NOT HWND_MESSAGE, so Explorer and FindWindowW can find it.
-        // Title stays empty: the hidden message window is identified by its class,
-        // and an untitled window is what FindWindowW(class, "")-style discovery expects.
+        // NULL parent (HWND::default()), not HWND_MESSAGE, so Explorer and
+        // FindWindowW(class, nullptr) can find it.
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!(""),
+            w!("EngageTrayHiddenWindow"),
             WS_OVERLAPPED,
             0,
             0,
@@ -222,7 +248,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         APP_INSTANCE = module;
-        TRAY_HWND = hwnd;
+
+        sampler::start(hwnd);
 
         // Initialize System Tray Icon
         if let Err(e) = add_tray_icon(hwnd) {
@@ -231,24 +258,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_debug("add_tray_icon succeeded.");
         }
 
-        // Update tooltip with initial status
         update_tray_tooltip(hwnd);
 
-        // Show the flyout dashboard immediately on launch
+        // Show the panel on launch; its first paint reads the sampler cache.
         FlyoutWindow::show();
 
         log_debug("System Tray & Flyout initialized. Entering Win32 Message Loop.");
 
-        // Win32 Message Loop
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            if let Some(flyout) = FlyoutWindow::hwnd() {
+                let belongs = msg.hwnd.0 == flyout.0 || IsChild(flyout, msg.hwnd).as_bool();
+                if belongs && msg.message == WM_KEYDOWN && msg.wParam.0 as u16 == VK_RETURN.0 {
+                    // Native buttons activate on Space; Enter reaches them only
+                    // through a dialog default button, which this panel has none of.
+                    SendMessageW(msg.hwnd, BM_CLICK, WPARAM(0), LPARAM(0));
+                    continue;
+                }
+                if belongs && IsDialogMessageW(flyout, &msg).as_bool() {
+                    continue;
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
         log_debug("Message loop exited. Cleaning up tray icon.");
-
-        // Cleanup tray icon on exit
         remove_tray_icon(hwnd);
     }
 
@@ -259,16 +294,13 @@ unsafe fn create_tray_icon(instance: windows::Win32::Foundation::HMODULE) -> HIC
     let mut and_mask = [0xFFu8; 32]; // 16x16 1-bit mask (1 = transparent, 0 = draw pixel)
     let mut xor_mask = [0u8; 16 * 16 * 4]; // 16x16 BGRA
 
-    // Draw an electric cyan battery icon with a lightning bolt
     for y in 0..16 {
         for x in 0..16 {
             let idx = (y * 16 + x) * 4;
-            // Battery outer casing (x: 2..12, y: 3..12) and terminal (x: 13..14, y: 6..9)
             let is_casing = ((x == 2 || x == 12) && (y >= 3 && y <= 12))
                 || ((y == 3 || y == 12) && (x >= 2 && x <= 12))
                 || ((x >= 13 && x <= 14) && (y >= 6 && y <= 9));
 
-            // Central electric lightning bolt
             let is_bolt = (x == 7 && y >= 5 && y <= 7)
                 || (x == 6 && y == 7)
                 || (x == 8 && y == 7)
@@ -276,17 +308,17 @@ unsafe fn create_tray_icon(instance: windows::Win32::Foundation::HMODULE) -> HIC
                 || (x == 6 && y == 9);
 
             if is_casing {
-                xor_mask[idx] = 0xFF;     // B
-                xor_mask[idx + 1] = 0xF0; // G
-                xor_mask[idx + 2] = 0x00; // R (Electric Cyan #00F0FF)
-                xor_mask[idx + 3] = 0xFF; // Alpha
+                xor_mask[idx] = 0xFF;
+                xor_mask[idx + 1] = 0xF0;
+                xor_mask[idx + 2] = 0x00;
+                xor_mask[idx + 3] = 0xFF;
                 let bit_idx = (y * 16 + x) as usize;
                 and_mask[bit_idx / 8] &= !(1 << (7 - (bit_idx % 8)));
             } else if is_bolt {
-                xor_mask[idx] = 0x00;     // B
-                xor_mask[idx + 1] = 0xE0; // G
-                xor_mask[idx + 2] = 0xFF; // R (Bright Amber/Yellow Bolt)
-                xor_mask[idx + 3] = 0xFF; // Alpha
+                xor_mask[idx] = 0x00;
+                xor_mask[idx + 1] = 0xE0;
+                xor_mask[idx + 2] = 0xFF;
+                xor_mask[idx + 3] = 0xFF;
                 let bit_idx = (y * 16 + x) as usize;
                 and_mask[bit_idx / 8] &= !(1 << (7 - (bit_idx % 8)));
             }
@@ -318,16 +350,37 @@ unsafe fn add_tray_icon(hwnd: HWND) -> Result<(), windows::core::Error> {
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = icon;
 
-    let tip = "Project Engage: Hardware Limiter Active";
-    for (i, c) in tip.encode_utf16().enumerate().take(127) {
-        nid.szTip[i] = c;
-    }
-
     // No NIF_INFO balloon: launching or re-adding the icon after
     // TaskbarCreated must never toast.
-
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     Ok(())
+}
+
+fn tray_tooltip_text() -> String {
+    match sampler::cached_status() {
+        None => "Project Engage: Initializing...".to_string(),
+        Some(status) if !status.success => {
+            "Project Engage: Service offline (repair from the tray menu)".to_string()
+        }
+        Some(status) => {
+            let limit = if status.one_shot_active {
+                100
+            } else {
+                status.active_limit
+            };
+            let mode = if status.is_charging {
+                "charging"
+            } else if status.is_plugged_in {
+                "protected"
+            } else {
+                "on battery"
+            };
+            format!(
+                "Project Engage: limit {limit}%, battery {}% ({mode})",
+                status.battery_percent
+            )
+        }
+    }
 }
 
 unsafe fn update_tray_tooltip(hwnd: HWND) {
@@ -337,37 +390,12 @@ unsafe fn update_tray_tooltip(hwnd: HWND) {
     nid.uID = TRAY_ICON_UID;
     nid.uFlags = NIF_TIP;
 
-    let status = send_ipc_request_once(&IpcRequest::GetStatus)
-        .unwrap_or_else(|_| IpcResponse::error("Service offline"));
-
-    let tip_text = if status.success {
-        let pwr = if status.is_charging {
-            "Charging"
-        } else if status.is_plugged_in {
-            "AC Bypass"
-        } else {
-            "Battery"
-        };
-        format!(
-            "Project Engage: Limit {}% | Battery {}% ({})",
-            if status.one_shot_active { 100 } else { status.active_limit },
-            status.battery_percent,
-            pwr
-        )
-    } else {
-        "Project Engage: Service offline (Repair from tray menu)".to_string()
-    };
-
-    for (i, c) in tip_text.encode_utf16().enumerate().take(127) {
+    let text = tray_tooltip_text();
+    for (i, c) in text.encode_utf16().enumerate().take(127) {
         nid.szTip[i] = c;
     }
 
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-}
-
-/// Flyout clicks refresh the tray tooltip through this crate-level shim.
-pub fn update_tray_tooltip_global() {
-    unsafe { update_tray_tooltip(TRAY_HWND) };
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -378,40 +406,109 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+unsafe fn add_menu_item(menu: HMENU, id: usize, text: PCWSTR, checked: bool) {
+    let flags = if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let _ = AppendMenuW(menu, flags, id, text);
+}
+
+unsafe fn add_menu_separator(menu: HMENU) {
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+}
+
+unsafe fn append_limit_items(menu: HMENU, status: &engage_ipc::IpcResponse) {
+    match model::limit_capability(&status.capability) {
+        model::LimitCapability::Variable => {
+            for (id, percent) in [
+                (ID_TRAY_LIMIT_70, 70),
+                (ID_TRAY_LIMIT_80, 80),
+                (ID_TRAY_LIMIT_90, 90),
+            ] {
+                let checked = status.active_limit == percent && !status.one_shot_active;
+                let label = match percent {
+                    70 => w!("Limit 70%"),
+                    80 => w!("Limit 80%"),
+                    _ => w!("Limit 90%"),
+                };
+                add_menu_item(menu, id, label, checked);
+            }
+        }
+        model::LimitCapability::Fixed => {
+            let checked = status.active_limit == 80 && !status.one_shot_active;
+            add_menu_item(menu, ID_TRAY_LIMIT_80, w!("Hold at 80%"), checked);
+        }
+        model::LimitCapability::Unsupported => {}
+    }
+}
+
 unsafe fn show_context_menu(hwnd: HWND) {
     let menu = match CreatePopupMenu() {
         Ok(m) => m,
         Err(_) => return,
     };
 
-    let status = send_ipc_request_once(&IpcRequest::GetStatus)
-        .unwrap_or_else(|_| IpcResponse::error("Service offline"));
-    let active_limit = status.active_limit;
-    let is_one_shot = status.one_shot_active;
-    let autostart_on = is_autostart_enabled();
-
-    let flag_70 = if active_limit == 70 && !is_one_shot { MF_CHECKED } else { MF_UNCHECKED };
-    let flag_80 = if active_limit == 80 && !is_one_shot { MF_CHECKED } else { MF_UNCHECKED };
-    let flag_90 = if active_limit == 90 && !is_one_shot { MF_CHECKED } else { MF_UNCHECKED };
-    let flag_100 = if is_one_shot { MF_CHECKED } else { MF_UNCHECKED };
-    let flag_auto = if autostart_on { MF_CHECKED } else { MF_UNCHECKED };
-
-    let _ = AppendMenuW(menu, flag_70 | MF_STRING, ID_TRAY_LIMIT_70, w!("Limit 70% (Maximum Lifespan)"));
-    let _ = AppendMenuW(menu, flag_80 | MF_STRING, ID_TRAY_LIMIT_80, w!("Limit 80% (Daily Balanced - Recommended)"));
-    let _ = AppendMenuW(menu, flag_90 | MF_STRING, ID_TRAY_LIMIT_90, w!("Limit 90% (High Capacity - Travel)"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, flag_100 | MF_STRING, ID_TRAY_ONE_SHOT, w!("100% One-Shot Top-Up"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, flag_auto | MF_STRING, ID_TRAY_AUTOSTART, w!("Auto-Start on System Boot"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_PANEL, w!("Open Project Engage Dashboard"));
-
-    if !status.success {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"));
+    let status = sampler::cached_status();
+    match status.as_ref() {
+        // Before the first sample the tray cannot know the capabilities.
+        None => {
+            add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"), false);
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
+        }
+        Some(status) if !status.success => {
+            add_menu_item(
+                menu,
+                ID_TRAY_AUTOSTART,
+                w!("Start at logon"),
+                is_autostart_enabled(),
+            );
+            add_menu_item(
+                menu,
+                ID_TRAY_SHOW_LIVE,
+                w!("Show live current"),
+                sampler::telemetry_enabled(),
+            );
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
+            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"), false);
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
+        }
+        Some(status) => {
+            append_limit_items(menu, status);
+            if model::limit_capability(&status.capability) != model::LimitCapability::Unsupported {
+                add_menu_separator(menu);
+                add_menu_item(
+                    menu,
+                    ID_TRAY_ONE_SHOT,
+                    w!("One-shot to 100%"),
+                    status.one_shot_active,
+                );
+            }
+            add_menu_separator(menu);
+            add_menu_item(
+                menu,
+                ID_TRAY_AUTOSTART,
+                w!("Start at logon"),
+                is_autostart_enabled(),
+            );
+            add_menu_item(
+                menu,
+                ID_TRAY_SHOW_LIVE,
+                w!("Show live current"),
+                sampler::telemetry_enabled(),
+            );
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
+            add_menu_separator(menu);
+            add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
+        }
     }
-
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT_UI, w!("Exit Project Engage"));
 
     let mut cursor_pos = POINT::default();
     let _ = GetCursorPos(&mut cursor_pos);
@@ -429,24 +526,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
 }
 
-/// One elevated ShellExecuteW(runas) of this same exe with --repair, hidden.
-/// Only the explicit tray-menu Repair action uses it; normal startup never elevates.
-unsafe fn launch_repair_elevated() {
-    if let Ok(current_exe) = env::current_exe() {
-        let exe_wide: Vec<u16> = current_exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-        let args_wide: Vec<u16> = "--repair".encode_utf16().chain(Some(0)).collect();
-        let res = ShellExecuteW(
-            HWND(std::ptr::null_mut()),
-            w!("runas"),
-            PCWSTR(exe_wide.as_ptr()),
-            PCWSTR(args_wide.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        );
-        log_debug(&format!("repair ShellExecuteW(runas --repair) returned: {res:?}"));
-    }
-}
-
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -458,17 +537,15 @@ unsafe extern "system" fn tray_wnd_proc(
             let event = lparam.0 as u32;
             match event {
                 WM_LBUTTONUP => {
-                    // Left click: Toggle Flyout Window
-                    FlyoutWindow::toggle();
+                    FlyoutWindow::tray_left_click();
                     update_tray_tooltip(hwnd);
-                }
-                WM_RBUTTONUP => {
-                    // Right click: Show Native Win32 Context Menu
-                    show_context_menu(hwnd);
                 }
                 WM_LBUTTONDBLCLK => {
                     FlyoutWindow::show();
                     update_tray_tooltip(hwnd);
+                }
+                WM_RBUTTONUP => {
+                    show_context_menu(hwnd);
                 }
                 _ => {}
             }
@@ -477,47 +554,40 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as usize;
             match id {
-                ID_TRAY_LIMIT_70 => {
-                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 70 });
-                    update_tray_tooltip(hwnd);
-                }
-                ID_TRAY_LIMIT_80 => {
-                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 80 });
-                    update_tray_tooltip(hwnd);
-                }
-                ID_TRAY_LIMIT_90 => {
-                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 90 });
-                    update_tray_tooltip(hwnd);
-                }
+                ID_TRAY_LIMIT_70 => sampler::set_limit(70),
+                ID_TRAY_LIMIT_80 => sampler::set_limit(80),
+                ID_TRAY_LIMIT_90 => sampler::set_limit(90),
                 ID_TRAY_ONE_SHOT => {
-                    if let Ok(st) = send_ipc_request_once(&IpcRequest::GetStatus) {
-                        let _ = send_ipc_request_once(&IpcRequest::SetOneShotFull {
-                            enabled: !st.one_shot_active,
-                        });
+                    if let Some(status) = sampler::cached_status() {
+                        sampler::set_one_shot(!status.one_shot_active);
                     }
-                    update_tray_tooltip(hwnd);
                 }
                 ID_TRAY_AUTOSTART => {
-                    let current = is_autostart_enabled();
-                    let _ = set_autostart_enabled(!current);
+                    if let Err(e) = set_autostart_enabled(!is_autostart_enabled()) {
+                        log_debug(&format!("autostart toggle failed: {e}"));
+                    }
                 }
-                ID_TRAY_OPEN_PANEL => {
-                    FlyoutWindow::show();
-                    update_tray_tooltip(hwnd);
+                ID_TRAY_SHOW_LIVE => {
+                    sampler::set_telemetry_enabled(!sampler::telemetry_enabled());
                 }
-                ID_TRAY_REPAIR_SERVICE => {
-                    launch_repair_elevated();
-                }
+                ID_TRAY_OPEN_PANEL => FlyoutWindow::show(),
+                ID_TRAY_REPAIR_SERVICE => launch_repair_elevated(),
                 ID_TRAY_EXIT_UI => {
                     remove_tray_icon(hwnd);
                     PostQuitMessage(0);
+                    return LRESULT(0);
                 }
                 _ => {}
             }
+            update_tray_tooltip(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        msg if msg == sampler::WM_APP_STATUS => {
+            update_tray_tooltip(hwnd);
             LRESULT(0)
         }
         _ if msg == unsafe { WM_TASKBAR_CREATED } && msg != 0 => {
