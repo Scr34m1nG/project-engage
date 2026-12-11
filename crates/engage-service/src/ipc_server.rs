@@ -5,8 +5,12 @@ use crate::diagnostics;
 use crate::hardware::HardwareExecutor;
 use crate::health::HealthCache;
 use crate::power_events::query_power_status;
+use crate::schedule;
 use crate::state::ServiceState;
-use engage_ipc::{is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME};
+use engage_ipc::{
+    is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME, ScheduleConfig,
+    ScheduleStatus,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -235,7 +239,68 @@ impl IpcServer {
             IpcRequest::SetOneShotFull { enabled } => {
                 Self::change_one_shot(state, executor, enabled, health)
             }
+            IpcRequest::SetSchedule { config } => Self::change_schedule(state, config, health),
         }
+    }
+
+    /// Validates, persists, and re-arms the daily schedule. The window
+    /// transition itself runs on the engine thread (WM_APP rearm -> tick);
+    /// any limit write goes through the executor, never direct hardware.
+    fn change_schedule(
+        state: &Arc<Mutex<ServiceState>>,
+        config: ScheduleConfig,
+        health: &HealthCache,
+    ) -> IpcResponse {
+        let rejection = {
+            if let Err(e) = schedule::validate(&config) {
+                let s = match state.lock() {
+                    Ok(guard) => guard,
+                    Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+                };
+                let (pct, plugged, charging) = query_power_status();
+                Some(Self::respond(
+                    &s, pct, plugged, charging, None, false,
+                    format!("Invalid schedule: {e}"),
+                    health,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(resp) = rejection {
+            return resp;
+        }
+
+        let (success, message) = {
+            let mut s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            s.config.schedule = config;
+            // Fresh window state: the tick recomputes from the clock and
+            // applies the target immediately if we are inside the window.
+            s.schedule_window_active = false;
+            s.schedule_manual_override = false;
+            let (weekday, minutes, unix) = schedule::now_local();
+            s.schedule_next_event_unix = schedule::next_event(weekday, minutes, &config)
+                .map(|n| unix + n.delta_minutes * 60)
+                .unwrap_or(0);
+            s.record_event("schedule updated".to_string());
+            match s.save_config() {
+                Ok(()) => (true, "Schedule saved".to_string()),
+                Err(e) => (false, format!("Failed to save schedule: {e}")),
+            }
+        };
+
+        // Re-arm the timer and run the tick on the engine thread.
+        crate::power_events::request_schedule_tick();
+
+        let s = match state.lock() {
+            Ok(guard) => guard,
+            Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+        };
+        let (pct, plugged, charging) = query_power_status();
+        Self::respond(&s, pct, plugged, charging, None, success, message, health)
     }
 
     /// Diagnostics snapshot. Everything is copied out under the state lock,
@@ -294,6 +359,7 @@ impl IpcServer {
             last_apply_unix,
             health: cached_health,
             diagnostics: Some(snapshot),
+            schedule: None,
         }
     }
 
@@ -448,6 +514,12 @@ impl IpcServer {
             last_apply_unix: s.last_apply_unix,
             health: health.cached(),
             diagnostics: None,
+            schedule: Some(ScheduleStatus {
+                enabled: s.config.schedule.enabled,
+                active: s.schedule_window_active,
+                target_limit: s.config.schedule.target_limit,
+                next_event_unix: s.schedule_next_event_unix,
+            }),
         }
     }
 }

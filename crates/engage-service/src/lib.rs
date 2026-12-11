@@ -5,6 +5,7 @@ pub mod hardware;
 pub mod health;
 pub mod ipc_server;
 pub mod power_events;
+pub mod schedule;
 pub mod state;
 
 use engage_hal::detector::detect_controller;
@@ -194,6 +195,10 @@ pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Register Event-Driven Power Setting Notifications (Win32 API, 0% CPU polling)
     let _hwnd = PowerEventListener::start(state.clone(), executor.clone())?;
+
+    // 5b. Schedule: recompute from the persisted config (a restart inside a
+    // window applies the target once), then arm the one-shot timer.
+    power_events::initial_schedule_tick();
 
     // 6. Enter event-driven message loop (Zero CPU, awakened only by OS events)
     println!("[engage-service] Entering Win32 Event Loop. Zero CPU Polling active.");

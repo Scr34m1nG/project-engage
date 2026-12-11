@@ -34,6 +34,7 @@ pub enum IpcRequest {
     SetOneShotFull { enabled: bool },
     GetHealth,
     GetDiagnostics,
+    SetSchedule { config: ScheduleConfig },
 }
 
 impl IpcRequest {
@@ -98,6 +99,9 @@ pub struct IpcResponse {
     /// Present only on `GetDiagnostics` replies.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsSnapshot>,
+    /// Daily schedule status; `None` only on error replies.
+    #[serde(default)]
+    pub schedule: Option<ScheduleStatus>,
 }
 
 impl IpcResponse {
@@ -132,8 +136,62 @@ impl IpcResponse {
             last_apply_unix: 0,
             health: None,
             diagnostics: None,
+            schedule: None,
         }
     }
+}
+
+/// Daily charge schedule (PRD 5.3). Local minute precision; an overnight
+/// window has `end_minutes < start_minutes`. `days_mask` bit 0 = Monday.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct ScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub start_minutes: u16,
+    #[serde(default)]
+    pub end_minutes: u16,
+    #[serde(default = "default_schedule_target")]
+    pub target_limit: u8,
+    #[serde(default = "default_schedule_restore")]
+    pub restore_limit: u8,
+    #[serde(default = "default_days_mask")]
+    pub days_mask: u8,
+}
+
+fn default_schedule_target() -> u8 {
+    80
+}
+
+fn default_schedule_restore() -> u8 {
+    100
+}
+
+fn default_days_mask() -> u8 {
+    0x7F
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minutes: 1320, // 22:00
+            end_minutes: 420,    // 07:00
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        }
+    }
+}
+
+/// Schedule status for the UI: whether a window is live and when the next
+/// event fires (unix seconds; 0 when the schedule is off).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct ScheduleStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub target_limit: u8,
+    pub next_event_unix: u64,
 }
 
 /// Persistent user configuration stored on disk
@@ -149,6 +207,10 @@ pub struct AppConfig {
     /// Drain the battery back to the limit while AC stays attached.
     #[serde(default = "default_true")]
     pub drain_to_threshold: bool,
+    /// Daily charge schedule (v2 schema; older v2 files parse with the
+    /// disabled default).
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
 }
 
 /// Current config schema version (v2.0).
@@ -170,6 +232,7 @@ impl Default for AppConfig {
             previous_limit: 80,
             one_shot_active: false,
             drain_to_threshold: true,
+            schedule: ScheduleConfig::default(),
         }
     }
 }
@@ -240,6 +303,7 @@ mod tests {
             last_apply_unix: 1_700_000_000,
             health: None,
             diagnostics: None,
+            schedule: None,
         };
         let json_line = res.to_json_line().unwrap();
         assert!(json_line.ends_with('\n'));
@@ -325,6 +389,7 @@ mod tests {
             previous_limit: 80,
             one_shot_active: true,
             drain_to_threshold: false,
+            schedule: ScheduleConfig::default(),
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
@@ -385,5 +450,43 @@ mod tests {
         assert!(is_valid_limit(100));
         assert!(!is_valid_limit(60));
         assert!(!is_valid_limit(85));
+    }
+
+    #[test]
+    fn test_set_schedule_request_roundtrip() {
+        let req = IpcRequest::SetSchedule {
+            config: ScheduleConfig::default(),
+        };
+        assert_eq!(
+            IpcRequest::from_json_line(&req.to_json_line().unwrap()).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn test_schedule_config_defaults_disabled_overnight_22_07() {
+        let c = ScheduleConfig::default();
+        assert!(!c.enabled);
+        assert_eq!(c.start_minutes, 1320);
+        assert_eq!(c.end_minutes, 420);
+        assert_eq!(c.target_limit, 80);
+        assert_eq!(c.restore_limit, 100);
+        assert_eq!(c.days_mask, 0x7F);
+    }
+
+    #[test]
+    fn test_config_without_schedule_key_parses_with_default() {
+        // v2 file written before the schedule existed (M4a/M4b).
+        let json = r#"{"config_version":2,"active_limit":80,"previous_limit":80,"one_shot_active":false,"drain_to_threshold":true}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert!(!cfg.schedule.enabled);
+        assert_eq!(cfg.schedule.start_minutes, 1320);
+        assert_eq!(cfg.schedule.target_limit, 80);
+    }
+
+    #[test]
+    fn test_response_schedule_status_none_by_default() {
+        let res = IpcResponse::error("x");
+        assert!(res.schedule.is_none());
     }
 }

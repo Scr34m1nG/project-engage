@@ -272,6 +272,9 @@ mod tests {
             last_error: None,
             last_apply_unix: 0,
             events: VecDeque::new(),
+            schedule_window_active: false,
+            schedule_manual_override: false,
+            schedule_next_event_unix: 0,
         }))
     }
 

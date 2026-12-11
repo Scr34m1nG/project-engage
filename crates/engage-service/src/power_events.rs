@@ -5,6 +5,7 @@
 //! under the state lock and hands convergence to the hardware executor.
 
 use crate::hardware::HardwareExecutor;
+use crate::schedule;
 use crate::state::ServiceState;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, GUID, PCWSTR};
@@ -15,10 +16,10 @@ use windows::Win32::System::Power::{
     POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, MSG,
-    REGISTER_NOTIFICATION_FLAGS, WINDOW_EX_STYLE, WM_DESTROY,
-    WM_POWERBROADCAST, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, MSG,
+    REGISTER_NOTIFICATION_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_POWERBROADCAST,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 // Power setting GUIDs
@@ -31,6 +32,14 @@ pub const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0x00000000;
 
 static mut GLOBAL_STATE: Option<Arc<Mutex<ServiceState>>> = None;
 static mut GLOBAL_EXECUTOR: Option<HardwareExecutor> = None;
+static mut GLOBAL_HWND: Option<HWND> = None;
+
+/// Timer id of the one-shot schedule timer on the power-event window.
+const SCHEDULE_TIMER_ID: usize = 42;
+
+/// IPC asked the engine thread to re-run the schedule tick (SetSchedule,
+/// service start). Timer ownership never leaves the engine thread.
+pub const WM_APP_SCHEDULE_REARM: u32 = WM_APP + 20;
 
 /// Records the observed power fields under the lock, then asks the executor
 /// to converge hardware to the recorded config. Never blocks on WMI here.
@@ -62,9 +71,96 @@ unsafe fn request_resume_reconcile(pct: u8, plugged_in: bool, charging: bool) {
     } else {
         return;
     }
+    // Schedule: recompute; a missed start/end applies exactly once.
+    schedule_tick();
     if let Some(ref executor) = GLOBAL_EXECUTOR {
         let _ = executor.reconcile(None);
     }
+}
+
+/// One schedule tick: recompute the window from the clock, apply at most
+/// one transition through config + `limit_dirty` + Reconcile (never direct
+/// hardware, never WMI here), then re-arm the one-shot timer to the next
+/// event. Runs only on the engine thread (WM_TIMER / WM_APP rearm / resume).
+unsafe fn schedule_tick() {
+    let Some(ref state) = GLOBAL_STATE else { return };
+    let (weekday, minutes, unix) = schedule::now_local();
+    let (applied, rearm) = {
+        let Ok(mut s) = state.lock() else { return };
+        let cfg = s.config.schedule;
+        let covered = schedule::window_covers(weekday, minutes, &cfg);
+        let decision = schedule::decide(
+            &cfg,
+            s.schedule_window_active,
+            s.schedule_manual_override,
+            s.config.one_shot_active,
+            covered,
+        );
+        s.schedule_window_active = decision.window_active;
+        s.schedule_manual_override = decision.manual_override;
+        if let Some(limit) = decision.apply_limit {
+            s.config.active_limit = limit;
+            s.limit_dirty = true;
+            let _ = s.save_config();
+            s.record_event(format!("schedule applied {limit}%"));
+        }
+        // Re-arm to the next event. A due-now event was consumed by this
+        // tick; arming to it again would fire every second for the rest of
+        // the minute, so skip to the one after it.
+        let next = schedule::next_event(weekday, minutes, &cfg);
+        let rearm = match next {
+            Some(n) if n.delta_minutes == 0 => {
+                let (wd, mins) = if minutes == 1439 {
+                    ((weekday + 1) % 7, 0u16)
+                } else {
+                    (weekday, minutes + 1)
+                };
+                schedule::next_event(wd, mins, &cfg)
+            }
+            other => other,
+        };
+        s.schedule_next_event_unix = rearm
+            .map(|n| unix + n.delta_minutes * 60)
+            .unwrap_or(0);
+        (decision.apply_limit.is_some(), rearm.map(|n| n.delta_minutes * 60_000))
+    };
+
+    // One timer, always: kill first so unplug/replug/resume/rearm never
+    // stack timers, then arm the one-shot delay.
+    if let Some(hwnd) = GLOBAL_HWND {
+        let _ = KillTimer(hwnd, SCHEDULE_TIMER_ID);
+        if let Some(ms) = rearm {
+            let _ = SetTimer(
+                hwnd,
+                SCHEDULE_TIMER_ID,
+                ms.min(u32::MAX as u64) as u32,
+                None,
+            );
+        }
+    }
+
+    if applied {
+        if let Some(ref executor) = GLOBAL_EXECUTOR {
+            let _ = executor.reconcile(None);
+        }
+    }
+}
+
+/// Engine-thread schedule tick, requested from the IPC thread by
+/// SetSchedule. Posts the rearm message; the WndProc owns the timer.
+pub fn request_schedule_tick() {
+    unsafe {
+        if let Some(hwnd) = GLOBAL_HWND {
+            let _ = PostMessageW(hwnd, WM_APP_SCHEDULE_REARM, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Service start: recompute the window from the persisted config (a restart
+/// inside a window applies the target once) and arm the timer. Called from
+/// the engine thread before the message loop.
+pub fn initial_schedule_tick() {
+    unsafe { schedule_tick() };
 }
 
 /// Queries the current power status: (battery_percentage, is_plugged_in, is_charging)
@@ -121,6 +217,8 @@ impl PowerEventListener {
                 instance,
                 None,
             ).map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+            GLOBAL_HWND = Some(hwnd);
 
             let handle = HANDLE(hwnd.0 as _);
             let flags = REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -204,6 +302,19 @@ unsafe extern "system" fn power_wnd_proc(
                 }
             }
             LRESULT(1)
+        }
+        WM_TIMER => {
+            // The one-shot schedule timer fired; the tick recomputes from
+            // the clock and re-arms. No WMI, no hardware here.
+            if wparam.0 as usize == SCHEDULE_TIMER_ID {
+                unsafe { schedule_tick() };
+            }
+            LRESULT(0)
+        }
+        msg if msg == WM_APP_SCHEDULE_REARM => {
+            // SetSchedule / service start asked for a tick on this thread.
+            unsafe { schedule_tick() };
+            LRESULT(0)
         }
         WM_DESTROY => {
             PostQuitMessage(0);

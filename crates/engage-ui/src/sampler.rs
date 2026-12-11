@@ -352,6 +352,7 @@ mod tests {
             last_apply_unix: 0,
             health: None,
             diagnostics: None,
+            schedule: None,
         }
     }
 

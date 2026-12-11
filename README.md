@@ -51,6 +51,28 @@ trigger in `platform/spawn.rs`).
 - Dell, HP, Huawei, Xiaomi: experimental behind a flag; never reported as
   supported without a hardware test.
 
+## Daily schedule
+
+One optional charging window per day (start/end minute precision, local time,
+overnight windows like 22:00 → 07:00, per-weekday mask). The service arms a
+single one-shot Win32 timer to the next start/end event on the existing
+power-event window — no polling thread; unplug/replug never stacks timers,
+resume recomputes and applies a missed event exactly once. Precedence:
+one-shot > manual limit (cancels the window's remainder) > schedule window >
+base limit. The state machine is TLA+-modeled and TLC-checked
+(`spec/Schedule.tla`).
+
+## Battery health
+
+Design capacity, full-charge capacity, and cycle count are read from the
+standard ACPI WMI classes (`BatteryStaticData`, `BatteryFullChargedCapacity`,
+`BatteryCycleCount`) on a 60 s background cache — never on the status path.
+On the reference Acer these report through the service's WMI COM query
+(DesignedCapacity 57,488 mWh, FullChargedCapacity 41,780 mWh, CycleCount 0 →
+health 72%); PowerShell's CIM cmdlet may fail where the COM query succeeds.
+Firmware that omits a value shows `Not reported by firmware` — nothing is
+fabricated.
+
 ## Build
 
 ```

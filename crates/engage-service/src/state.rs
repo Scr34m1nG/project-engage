@@ -4,6 +4,7 @@
 //! hardware: every `ChargeController` call happens on the single hardware
 //! executor (`crate::hardware`).
 
+use crate::schedule;
 use engage_hal::traits::{CapabilityTier, ChargeController};
 use engage_ipc::{
     is_valid_limit, AppConfig, CONFIG_VERSION, DRAIN_TRIGGER_MARGIN_PCT, DEFAULT_CONFIG_PATH,
@@ -51,8 +52,16 @@ pub struct ServiceState {
     pub last_apply_unix: u64,
     /// Bounded protection event log (last `MAX_EVENTS`) for diagnostics:
     /// limit applied, one-shot on/off, drain start/stop, hardware errors,
-    /// service start/stop. Never the 1 Hz status reads.
+    /// service start/stop, schedule transitions. Never the 1 Hz status reads.
     pub events: VecDeque<String>,
+    /// Schedule window live (in-memory; recomputed from the clock on tick,
+    /// restart, and resume — never persisted).
+    pub schedule_window_active: bool,
+    /// A manual SetLimit cancelled the current window; the next start
+    /// re-arms. In-memory only (PRD 5.3: not persisted across restarts).
+    pub schedule_manual_override: bool,
+    /// Unix time of the next armed schedule event (status + timer re-arm).
+    pub schedule_next_event_unix: u64,
 }
 
 impl ServiceState {
@@ -65,6 +74,7 @@ impl ServiceState {
     /// Pins the config location; production always uses `new` (ProgramData).
     fn with_config_path(controller: Arc<dyn ChargeController>, config_path: PathBuf) -> Self {
         let config = load_config_at(&config_path);
+        let schedule_next_event_unix = schedule::next_event_unix_now(&config.schedule);
         println!(
             "[engage-service::state] Initialized for {} ({}) [{}] with active limit {}%",
             controller.vendor_name(),
@@ -88,6 +98,9 @@ impl ServiceState {
             last_error: None,
             last_apply_unix: 0,
             events: VecDeque::with_capacity(MAX_EVENTS),
+            schedule_window_active: false,
+            schedule_manual_override: false,
+            schedule_next_event_unix,
         }
     }
 
@@ -125,6 +138,13 @@ impl ServiceState {
         }
         self.cancel_drain_intent();
         self.bypass_latch = false;
+        // PRD 5.3: a manual limit during a window wins it; the rest of the
+        // window is cancelled and the next start re-arms. In-memory only.
+        if self.schedule_window_active {
+            self.schedule_manual_override = true;
+            self.schedule_window_active = false;
+            self.record_event("schedule window cancelled by manual limit".to_string());
+        }
         self.config.active_limit = percent;
         self.config.previous_limit = percent;
         self.config.one_shot_active = false;
@@ -147,15 +167,12 @@ impl ServiceState {
                 self.config.previous_limit
             );
         } else {
-            self.config.active_limit = self.config.previous_limit;
+            let revert_to = self.schedule_revert_limit();
+            self.config.active_limit = revert_to;
             self.config.one_shot_active = false;
-            self.record_event(format!(
-                "one-shot 100% disabled, reverted to {}%",
-                self.config.active_limit
-            ));
+            self.record_event(format!("one-shot 100% disabled, reverted to {revert_to}%"));
             println!(
-                "[engage-service::state] One-Shot 100% disabled, reverted to {}%",
-                self.config.active_limit
+                "[engage-service::state] One-Shot 100% disabled, reverted to {revert_to}%"
             );
         }
         self.cancel_drain_intent();
@@ -185,19 +202,21 @@ impl ServiceState {
         // charger is removed. The revert records the config and hands the
         // limit write to the executor instead of calling hardware here.
         if self.config.one_shot_active && one_shot_should_revert(pct, prev_plugged, plugged_in) {
+            // PRD 5.3: a live, un-overridden schedule window wins the
+            // revert target; otherwise the pre-one-shot limit returns.
+            let revert_to = self.schedule_revert_limit();
             println!(
-                "[engage-service::state] One-Shot full condition satisfied (pct={}, plugged={}). Reverting to previous limit: {}%",
-                pct, plugged_in, self.config.previous_limit
+                "[engage-service::state] One-Shot full condition satisfied (pct={}, plugged={}). Reverting to limit: {}%",
+                pct, plugged_in, revert_to
             );
-            let prev = self.config.previous_limit;
-            self.config.active_limit = prev;
+            self.config.active_limit = revert_to;
             self.config.one_shot_active = false;
             self.limit_dirty = true;
             self.cancel_drain_intent();
             self.bypass_latch = false;
-            self.record_event(format!("one-shot 100% reverted to {prev}%"));
+            self.record_event(format!("one-shot 100% reverted to {revert_to}%"));
             let _ = self.save_config();
-            return Some(PowerAction::ApplyLimit(prev));
+            return Some(PowerAction::ApplyLimit(revert_to));
         }
 
         // Rule FR-3 / FR-2: FixedToggleWithHysteresis — latch bypass at target,
@@ -261,6 +280,17 @@ impl ServiceState {
         }
 
         None
+    }
+
+    /// One-shot revert target (PRD 5.3 precedence): the schedule's target
+    /// while its window is live and not overridden, else the pre-one-shot
+    /// limit.
+    fn schedule_revert_limit(&self) -> u8 {
+        if self.schedule_window_active && !self.schedule_manual_override {
+            self.config.schedule.target_limit
+        } else {
+            self.config.previous_limit
+        }
     }
 
     /// Thin test/compat wrapper: update fields, then decide.
@@ -399,6 +429,9 @@ mod tests {
             last_error: None,
             last_apply_unix: 0,
             events: VecDeque::new(),
+            schedule_window_active: false,
+            schedule_manual_override: false,
+            schedule_next_event_unix: 0,
         }
     }
 
@@ -511,6 +544,7 @@ mod tests {
             previous_limit: 90,
             one_shot_active: false,
             drain_to_threshold: false,
+            schedule: Default::default(),
         };
         assert!(save_config_file_at(&path, &cfg).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -813,5 +847,63 @@ mod tests {
     #[test]
     fn one_shot_does_not_revert_below_unplug_threshold() {
         assert!(!one_shot_should_revert(94, true, false));
+    }
+
+    #[test]
+    fn one_shot_revert_during_schedule_window_applies_the_target() {
+        let mut s = test_state();
+        s.config.schedule.enabled = true;
+        s.config.schedule.target_limit = 80;
+        s.schedule_window_active = true;
+        s.config.active_limit = 100;
+        s.config.previous_limit = 70;
+        s.config.one_shot_active = true;
+
+        let action = s.handle_power_update(100, true, true);
+
+        assert_eq!(action, Some(PowerAction::ApplyLimit(80)));
+        assert_eq!(s.config.active_limit, 80);
+        assert!(!s.config.one_shot_active);
+        assert!(s.limit_dirty);
+    }
+
+    #[test]
+    fn one_shot_revert_outside_window_applies_previous_limit() {
+        let mut s = test_state();
+        s.config.active_limit = 100;
+        s.config.previous_limit = 70;
+        s.config.one_shot_active = true;
+
+        let action = s.handle_power_update(100, true, true);
+
+        assert_eq!(action, Some(PowerAction::ApplyLimit(70)));
+    }
+
+    #[test]
+    fn manual_limit_during_window_cancels_it_with_in_memory_override() {
+        let mut s = test_state();
+        s.config.schedule.enabled = true;
+        s.schedule_window_active = true;
+
+        let _ = s.set_limit_config(70);
+
+        assert!(!s.schedule_window_active);
+        assert!(s.schedule_manual_override);
+        assert_eq!(s.config.active_limit, 70);
+        assert!(s
+            .events
+            .iter()
+            .any(|e| e.contains("schedule window cancelled")));
+    }
+
+    #[test]
+    fn manual_limit_outside_window_does_not_touch_schedule_state() {
+        let mut s = test_state();
+        s.config.schedule.enabled = true;
+
+        let _ = s.set_limit_config(90);
+
+        assert!(!s.schedule_window_active);
+        assert!(!s.schedule_manual_override);
     }
 }
