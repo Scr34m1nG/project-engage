@@ -302,11 +302,15 @@ pub fn telemetry_line(enabled: bool, telemetry: Option<BatteryTelemetry>) -> Opt
 }
 
 /// Effective limit the hardware is actually holding. Fixed-toggle controllers
-/// cap every non-100% target at their EC ceiling, so a legacy 70/90 config must
-/// never be reported as applied.
+/// cap every target below 100 at their 80% care-mode ceiling; an explicit 100
+/// (schedule restore, legacy config) means full charge with no cap.
 pub fn effective_limit(status: &IpcResponse) -> u8 {
-    if !status.one_shot_active && limit_capability(&status.capability) == LimitCapability::Fixed {
-        FIXED_CEILING_PCT
+    if limit_capability(&status.capability) == LimitCapability::Fixed {
+        if status.one_shot_active || status.active_limit >= 100 {
+            100
+        } else {
+            FIXED_CEILING_PCT
+        }
     } else {
         status.active_limit
     }
@@ -394,11 +398,12 @@ fn capability_value(capability: &str) -> String {
     }
 }
 
-fn limit_field(capability: LimitCapability, effective: u8, one_shot: bool) -> String {
+fn limit_field(capability: LimitCapability, effective: u8) -> String {
     match capability {
         LimitCapability::Unsupported => "NOT SUPPORTED".to_string(),
-        LimitCapability::Fixed if !one_shot => format!("{effective}% (HARDWARE CAP)"),
-        _ => format!("{effective}%"),
+        LimitCapability::Fixed if effective >= 100 => format!("{effective}% (FULL CHARGE)"),
+        LimitCapability::Fixed => format!("{effective}% (HARDWARE CAP)"),
+        LimitCapability::Variable => format!("{effective}%"),
     }
 }
 
@@ -533,7 +538,7 @@ pub fn build(input: &Input) -> ViewModel {
             ("CAPABILITY", capability_value(&status.capability)),
         ),
         row(
-            ("LIMIT", limit_field(capability, effective, status.one_shot_active)),
+            ("LIMIT", limit_field(capability, effective)),
             ("ONE-SHOT", if status.one_shot_active { "ON" } else { "OFF" }),
         ),
         row(
@@ -562,7 +567,11 @@ pub fn build(input: &Input) -> ViewModel {
         }
         LimitCapability::Fixed => {
             vm.limit_kind = LimitKind::Static;
-            vm.limit_note = format!("HARDWARE CAP: {FIXED_CEILING_PCT}%");
+            vm.limit_note = if effective >= 100 {
+                "FULL CHARGE (NO HARDWARE CAP)".to_string()
+            } else {
+                format!("HARDWARE CAP: {FIXED_CEILING_PCT}%")
+            };
             vm.one_shot_visible = true;
             vm.one_shot_enabled = !input.pending;
         }
@@ -1227,6 +1236,10 @@ mod tests {
         fixed.active_limit = 90;
         assert_eq!(effective_limit(&fixed), 80);
 
+        let mut fixed_full = status(FIXED_CAPABILITY);
+        fixed_full.active_limit = 100;
+        assert_eq!(effective_limit(&fixed_full), 100);
+
         let mut fixed_one_shot = status(FIXED_CAPABILITY);
         fixed_one_shot.one_shot_active = true;
         fixed_one_shot.active_limit = 100;
@@ -1235,6 +1248,57 @@ mod tests {
         let mut variable = status(VARIABLE_CAPABILITY);
         variable.active_limit = 90;
         assert_eq!(effective_limit(&variable), 90);
+    }
+
+    #[test]
+    fn fixed_full_charge_at_100_has_no_hardware_cap() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.active_limit = 100;
+        s.battery_percent = 95;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.limit_text, "LIMIT 100%");
+        assert_eq!(vm.limit_note, "FULL CHARGE (NO HARDWARE CAP)");
+        assert_eq!(vm.rows[2].left.value, "100% (FULL CHARGE)");
+        assert_eq!(vm.state_text, "PROTECTED AT 100%");
+        assert_eq!(vm.chip_text, "PROTECTED");
+    }
+
+    #[test]
+    fn fixed_full_charge_charging_at_100() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.active_limit = 100;
+        s.is_charging = true;
+        s.battery_percent = 95;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.limit_text, "LIMIT 100%");
+        assert_eq!(vm.state_text, "CHARGING TO 100%");
+        assert_eq!(vm.chip_text, "CHARGING");
+        assert_eq!(vm.rows[2].left.value, "100% (FULL CHARGE)");
+    }
+
+    #[test]
+    fn fixed_one_shot_grid_says_full_charge() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.one_shot_active = true;
+        s.active_limit = 100;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.state_text, "ONE-SHOT TO 100%");
+        assert_eq!(vm.rows[2].left.value, "100% (FULL CHARGE)");
+        assert_eq!(vm.limit_note, "FULL CHARGE (NO HARDWARE CAP)");
+    }
+
+    #[test]
+    fn native_variable_limit_100_stays_plain() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.active_limit = 100;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.limit_text, "LIMIT 100%");
+        assert_eq!(vm.rows[2].left.value, "100%");
+        assert_eq!(vm.state_text, "PROTECTED AT 100%");
     }
 
     #[test]
