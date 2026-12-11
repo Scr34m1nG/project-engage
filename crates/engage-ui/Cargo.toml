@@ -2,11 +2,10 @@
 name = "engage-ui"
 version = "0.1.0"
 edition = "2021"
-description = "Project Engage - Master Application & User Interface"
+description = "Project Engage - Tray UI (non-elevated client of engage-service)"
 
 [dependencies]
 engage-ipc = { path = "../engage-ipc" }
-engage-service = { path = "../engage-service" }
 winreg = "0.52"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -15,4 +14,5 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_Security",
 ] }

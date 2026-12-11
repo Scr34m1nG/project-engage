@@ -1,38 +1,47 @@
 #![windows_subsystem = "windows"]
-//! Project Engage - Master Executable (UI, Tray, In-App Settings & Embedded Service Engine)
+//! Project Engage - Tray UI.
+//!
+//! Non-elevated client of the engage-service Windows Service: tray icon,
+//! flyout dashboard, and named-pipe IPC. The service is the only hardware
+//! writer. Normal startup never elevates, never spawns a process, and never
+//! talks to the service before the single-instance mutex is held.
 
 mod autostart;
 mod flyout;
 mod ipc_client;
+mod platform;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
 use engage_ipc::{IpcRequest, IpcResponse};
 use flyout::FlyoutWindow;
-use ipc_client::{send_ipc_request, send_ipc_request_once};
+use ipc_client::send_ipc_request_once;
+use platform::spawn::hidden_command;
 use std::env;
+use std::path::PathBuf;
+use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WIN32_ERROR, WPARAM,
+    GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    IsUserAnAdmin, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
-    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
     WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 100;
 const TRAY_ICON_UID: u32 = 1001;
-const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 static mut WM_TASKBAR_CREATED: u32 = 0;
 
 const ID_TRAY_LIMIT_70: usize = 2001;
@@ -42,7 +51,11 @@ const ID_TRAY_ONE_SHOT: usize = 2004;
 const ID_TRAY_AUTOSTART: usize = 2005;
 const ID_TRAY_OPEN_PANEL: usize = 2006;
 const ID_TRAY_EXIT_UI: usize = 2007;
-const ID_TRAY_ELEVATE_SERVICE: usize = 2008;
+const ID_TRAY_REPAIR_SERVICE: usize = 2008;
+
+/// Bounds the second-instance window search to 400 ms, under the 500 ms budget.
+const SECOND_INSTANCE_ATTEMPTS: u32 = 10;
+const SECOND_INSTANCE_RETRY_MS: u64 = 40;
 
 static mut TRAY_HWND: HWND = HWND(std::ptr::null_mut());
 static mut APP_INSTANCE: windows::Win32::Foundation::HMODULE = windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
@@ -67,42 +80,69 @@ fn chrono_lite() -> u64 {
         .unwrap_or(0)
 }
 
-fn ensure_backend_service() {
-    log_debug("ensure_backend_service: checking status...");
+/// Elevated repair path (tray menu -> "Repair service (admin)").
+/// Runs with admin rights, installs or repairs the Windows Service through the
+/// service binary (SCM API, idempotent), and exits. No tray window, no mutex,
+/// no console: the service child is spawned with CREATE_NO_WINDOW.
+fn run_repair() -> Result<(), String> {
+    log_debug("repair mode: elevated --repair started");
 
-    // 1. Poll the Windows Service (or recently started service) for up to 2.5 seconds
-    // to give Windows Service Manager time to start the Session 0 background service.
-    for attempt in 0..25 {
-        if send_ipc_request_once(&IpcRequest::GetStatus).is_ok() {
-            log_debug(&format!("IPC connected to Windows Service (attempt {})", attempt));
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let service_exe: PathBuf = exe
+        .parent()
+        .map(|parent| parent.join("engage-service.exe"))
+        .ok_or_else(|| "current exe has no parent directory".to_string())?;
+
+    if !service_exe.is_file() {
+        log_debug(&format!(
+            "repair: engage-service.exe not found next to the UI at {}",
+            service_exe.display()
+        ));
+        return Ok(());
     }
 
-    // 2. Only if the Windows Service is truly offline / not installed, fallback to embedded engine
-    log_debug("Windows Service IPC offline. Spawning embedded engine thread as fallback...");
-    std::thread::spawn(|| {
-        if let Err(e) = engage_service::run_engine() {
-            log_debug(&format!("[engine] Background engine error: {e}"));
+    let output = hidden_command(&service_exe).arg("--install").output();
+    match output {
+        Ok(output) => {
+            let code = output.status.code().unwrap_or(-1);
+            log_debug(&format!(
+                "repair: engage-service.exe --install exit code {code}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
-    });
-
-    for _ in 0..15 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if send_ipc_request_once(&IpcRequest::GetStatus).is_ok() {
-            log_debug("IPC connection established with embedded engine!");
-            break;
-        }
+        Err(e) => log_debug(&format!(
+            "repair: failed to spawn engage-service.exe --install: {e}"
+        )),
     }
+
+    Ok(())
 }
 
-pub fn update_tray_tooltip_global() {
-    unsafe {
-        if TRAY_HWND.0 as usize != 0 {
-            update_tray_tooltip(TRAY_HWND);
+/// Second instance: locate the first instance's tray window and ask it to open
+/// the panel, then exit. Bounded to 400 ms so this never hangs the launcher.
+fn signal_existing_tray_window() {
+    for _ in 0..SECOND_INSTANCE_ATTEMPTS {
+        // Class-only search: a NULL window name matches any title, so this finds
+        // the first instance's tray window regardless of its text.
+        let found = unsafe { FindWindowW(w!("EngageTrayWindowClass"), PCWSTR::null()) };
+        if let Ok(hwnd) = found {
+            if hwnd.0 as usize != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        WPARAM(ID_TRAY_OPEN_PANEL),
+                        LPARAM(0),
+                    );
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return;
+            }
         }
+        std::thread::sleep(Duration::from_millis(SECOND_INSTANCE_RETRY_MS));
     }
+    log_debug("signal_existing_tray_window: no tray window found");
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -113,109 +153,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     log_debug(&format!("ProjectEngage started with args: {:?}", args));
 
-    // 1. Windows Service Mode (Session 0)
-    if args.contains(&"--service".to_string()) {
-        let _ = engage_service::run_as_service();
+    // --repair: elevated helper mode. No tray window, no single-instance mutex.
+    if args.iter().any(|arg| arg == "--repair") {
+        if let Err(e) = run_repair() {
+            log_debug(&format!("repair failed: {e}"));
+        }
         return Ok(());
     }
 
-    // 2. Console Debug Engine Mode
-    if args.contains(&"--console".to_string()) {
-        engage_service::run_engine()?;
-        return Ok(());
-    }
-
-    // 3. Install Service Mode
-    if args.contains(&"--install".to_string()) {
-        match engage_service::install_service() {
-            Ok(()) => log_debug("install_service succeeded"),
-            Err(e) => log_debug(&format!("install_service failed: {e}")),
-        }
-        let _ = set_autostart_enabled(true);
-        return Ok(());
-    }
-
-    // 4. Uninstall Service Mode
-    if args.contains(&"--uninstall".to_string()) {
-        let _ = set_autostart_enabled(false);
-        engage_service::uninstall_service()?;
-        return Ok(());
-    }
-
-    // 5. Check Administrator Elevation
-    let is_admin = unsafe { IsUserAnAdmin().as_bool() };
-    log_debug(&format!("Current process is_admin: {}", is_admin));
-
-    // If NOT admin, trigger Windows UAC elevation prompt so hardware ACPI can be controlled
-    if !is_admin && !args.contains(&"--no-elevate".to_string()) && !args.contains(&"--service".to_string()) {
-        log_debug("Not running as admin. Triggering Windows UAC prompt via ShellExecuteW(runas)...");
-        if let Ok(current_exe) = env::current_exe() {
-            let exe_wide: Vec<u16> = current_exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-            unsafe {
-                let res = ShellExecuteW(
-                    HWND::default(),
-                    w!("runas"),
-                    PCWSTR(exe_wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-                log_debug(&format!("ShellExecuteW returned: {:?}", res.0));
-                if res.0 as usize > 32 {
-                    // Elevated child successfully launched! Exit current unprivileged parent.
-                    log_debug("Elevated child process spawned. Exiting unprivileged launcher.");
-                    return Ok(());
-                } else {
-                    log_debug("User dismissed or cancelled UAC elevation prompt. Continuing in limited mode.");
-                }
-            }
-        }
-    }
-
-    // If running as Administrator, auto-register and start Windows Service (Session 0)
-    if is_admin {
-        log_debug("Administrator session verified. Ensuring Windows Service is installed & running...");
-        match engage_service::install_service() {
-            Ok(()) => log_debug("install_service succeeded"),
-            Err(e) => log_debug(&format!("install_service failed: {e}")),
-        }
-        let start = std::process::Command::new("sc").args(&["start", "ProjectEngage"]).output();
-        match start {
-            Ok(o) => log_debug(&format!("sc start ProjectEngage: {:?} {}", o.status.code(), String::from_utf8_lossy(&o.stdout).trim())),
-            Err(e) => log_debug(&format!("sc start ProjectEngage failed to spawn: {e}")),
-        }
-    }
-
-    // 6. Normal Mode: GUI & System Tray
-    // Single-Instance Mutex Check
+    // Single-instance mutex FIRST: before any autostart, IPC, or repair work.
     unsafe {
         SetLastError(WIN32_ERROR(0));
         let _mutex = CreateMutexW(None, true, w!("ProjectEngageMasterMutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log_debug("Existing ProjectEngage process running. Signaling to open panel...");
-            let existing = FindWindowW(w!("EngageTrayWindowClass"), w!("EngageTrayHiddenWindow"));
-            if let Ok(h) = existing {
-                if h.0 as usize != 0 {
-                    let _ = PostMessageW(h, WM_COMMAND, WPARAM(ID_TRAY_OPEN_PANEL), LPARAM(0));
-                    let _ = SetForegroundWindow(h);
-                }
-            }
+            signal_existing_tray_window();
             return Ok(());
         }
     }
 
     log_debug("Single instance lock acquired. Proceeding to launch UI...");
 
-    // Ensure backend charge limiting engine is active
-    ensure_backend_service();
+    // Warm the autostart cache once at startup: WM_PAINT and the tray menu
+    // then read only the atomic, never the registry.
+    let _ = is_autostart_enabled();
 
     unsafe {
-        let instance = GetModuleHandleW(PCWSTR::null())?;
+        let module = GetModuleHandleW(PCWSTR::null())?;
+        let instance: HINSTANCE = module.into();
 
         let class_name = w!("EngageTrayWindowClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
-            hInstance: instance.into(),
+            hInstance: instance,
             lpszClassName: class_name,
             ..Default::default()
         };
@@ -224,11 +194,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         WM_TASKBAR_CREATED = RegisterWindowMessageW(w!("TaskbarCreated"));
 
-        // Use NULL parent (HWND::default()), NOT HWND_MESSAGE, so Explorer and FindWindowW can find it
+        // Use NULL parent (HWND::default()), NOT HWND_MESSAGE, so Explorer and FindWindowW can find it.
+        // Title stays empty: the hidden message window is identified by its class,
+        // and an untitled window is what FindWindowW(class, "")-style discovery expects.
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
-            w!("EngageTrayHiddenWindow"),
+            w!(""),
             WS_OVERLAPPED,
             0,
             0,
@@ -249,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        APP_INSTANCE = instance.into();
+        APP_INSTANCE = module;
         TRAY_HWND = hwnd;
 
         // Initialize System Tray Icon
@@ -262,7 +234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Update tooltip with initial status
         update_tray_tooltip(hwnd);
 
-        // Show the Cyber-Industrial Flyout Dashboard immediately on launch
+        // Show the flyout dashboard immediately on launch
         FlyoutWindow::show();
 
         log_debug("System Tray & Flyout initialized. Entering Win32 Message Loop.");
@@ -342,7 +314,7 @@ unsafe fn add_tray_icon(hwnd: HWND) -> Result<(), windows::core::Error> {
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_UID;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_INFO;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = icon;
 
@@ -351,16 +323,8 @@ unsafe fn add_tray_icon(hwnd: HWND) -> Result<(), windows::core::Error> {
         nid.szTip[i] = c;
     }
 
-    // Windows 11 Tray Notification Toast
-    let title = "⚡ Project Engage Active";
-    for (i, c) in title.encode_utf16().enumerate().take(63) {
-        nid.szInfoTitle[i] = c;
-    }
-    let body = "Hardware battery charge limiter is active. Click to open dashboard.";
-    for (i, c) in body.encode_utf16().enumerate().take(255) {
-        nid.szInfo[i] = c;
-    }
-    nid.dwInfoFlags = NIIF_INFO;
+    // No NIF_INFO balloon: launching or re-adding the icon after
+    // TaskbarCreated must never toast.
 
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     Ok(())
@@ -373,7 +337,8 @@ unsafe fn update_tray_tooltip(hwnd: HWND) {
     nid.uID = TRAY_ICON_UID;
     nid.uFlags = NIF_TIP;
 
-    let status = send_ipc_request_once(&IpcRequest::GetStatus).unwrap_or_else(|_| IpcResponse::error("Offline"));
+    let status = send_ipc_request_once(&IpcRequest::GetStatus)
+        .unwrap_or_else(|_| IpcResponse::error("Service offline"));
 
     let tip_text = if status.success {
         let pwr = if status.is_charging {
@@ -390,7 +355,7 @@ unsafe fn update_tray_tooltip(hwnd: HWND) {
             pwr
         )
     } else {
-        "Project Engage: Initializing...".to_string()
+        "Project Engage: Service offline (Repair from tray menu)".to_string()
     };
 
     for (i, c) in tip_text.encode_utf16().enumerate().take(127) {
@@ -398,6 +363,11 @@ unsafe fn update_tray_tooltip(hwnd: HWND) {
     }
 
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+/// Flyout clicks refresh the tray tooltip through this crate-level shim.
+pub fn update_tray_tooltip_global() {
+    unsafe { update_tray_tooltip(TRAY_HWND) };
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -414,7 +384,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
         Err(_) => return,
     };
 
-    let status = send_ipc_request(&IpcRequest::GetStatus).unwrap_or_else(|_| IpcResponse::error("Offline"));
+    let status = send_ipc_request_once(&IpcRequest::GetStatus)
+        .unwrap_or_else(|_| IpcResponse::error("Service offline"));
     let active_limit = status.active_limit;
     let is_one_shot = status.one_shot_active;
     let autostart_on = is_autostart_enabled();
@@ -434,9 +405,9 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, flag_auto | MF_STRING, ID_TRAY_AUTOSTART, w!("Auto-Start on System Boot"));
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_PANEL, w!("Open Project Engage Dashboard"));
 
-    if !IsUserAnAdmin().as_bool() {
+    if !status.success {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_ELEVATE_SERVICE, w!("⚡ Enable Hardware Limit (Run as Admin)"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"));
     }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -456,6 +427,24 @@ unsafe fn show_context_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
+}
+
+/// One elevated ShellExecuteW(runas) of this same exe with --repair, hidden.
+/// Only the explicit tray-menu Repair action uses it; normal startup never elevates.
+unsafe fn launch_repair_elevated() {
+    if let Ok(current_exe) = env::current_exe() {
+        let exe_wide: Vec<u16> = current_exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let args_wide: Vec<u16> = "--repair".encode_utf16().chain(Some(0)).collect();
+        let res = ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            w!("runas"),
+            PCWSTR(exe_wide.as_ptr()),
+            PCWSTR(args_wide.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        );
+        log_debug(&format!("repair ShellExecuteW(runas --repair) returned: {res:?}"));
+    }
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -481,10 +470,6 @@ unsafe extern "system" fn tray_wnd_proc(
                     FlyoutWindow::show();
                     update_tray_tooltip(hwnd);
                 }
-                _ if event == NIN_BALLOONUSERCLICK => {
-                    FlyoutWindow::show();
-                    update_tray_tooltip(hwnd);
-                }
                 _ => {}
             }
             LRESULT(0)
@@ -493,20 +478,20 @@ unsafe extern "system" fn tray_wnd_proc(
             let id = (wparam.0 & 0xFFFF) as usize;
             match id {
                 ID_TRAY_LIMIT_70 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 70 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 70 });
                     update_tray_tooltip(hwnd);
                 }
                 ID_TRAY_LIMIT_80 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 80 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 80 });
                     update_tray_tooltip(hwnd);
                 }
                 ID_TRAY_LIMIT_90 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 90 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 90 });
                     update_tray_tooltip(hwnd);
                 }
                 ID_TRAY_ONE_SHOT => {
-                    if let Ok(st) = send_ipc_request(&IpcRequest::GetStatus) {
-                        let _ = send_ipc_request(&IpcRequest::SetOneShotFull {
+                    if let Ok(st) = send_ipc_request_once(&IpcRequest::GetStatus) {
+                        let _ = send_ipc_request_once(&IpcRequest::SetOneShotFull {
                             enabled: !st.one_shot_active,
                         });
                     }
@@ -520,20 +505,8 @@ unsafe extern "system" fn tray_wnd_proc(
                     FlyoutWindow::show();
                     update_tray_tooltip(hwnd);
                 }
-                ID_TRAY_ELEVATE_SERVICE => {
-                    if let Ok(current_exe) = env::current_exe() {
-                        let exe_wide: Vec<u16> = current_exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-                        unsafe {
-                            ShellExecuteW(
-                                HWND(std::ptr::null_mut()),
-                                w!("runas"),
-                                PCWSTR(exe_wide.as_ptr()),
-                                PCWSTR::null(),
-                                PCWSTR::null(),
-                                SW_SHOWNORMAL,
-                            );
-                        }
-                    }
+                ID_TRAY_REPAIR_SERVICE => {
+                    launch_repair_elevated();
                 }
                 ID_TRAY_EXIT_UI => {
                     remove_tray_icon(hwnd);

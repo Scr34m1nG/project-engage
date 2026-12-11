@@ -10,11 +10,23 @@ use engage_ipc::DEFAULT_CONFIG_PATH;
 use ipc_server::IpcServer;
 use power_events::PowerEventListener;
 use state::ServiceState;
-use std::env;
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+};
+use windows::Win32::System::Services::{
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_HANDLE,
+    SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR_NORMAL, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP, SERVICE_QUERY_STATUS,
+    SERVICE_START, SERVICE_WIN32_OWN_PROCESS,
+};
+use windows::core::PCWSTR;
 use windows_service::{
     define_windows_service,
     service::{
@@ -127,55 +139,245 @@ pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub fn install_service() -> Result<(), Box<dyn std::error::Error>> {
-    let current_exe = env::current_exe()?;
-    let exe_path = current_exe.to_str().ok_or("Invalid exe path")?;
-    println!("[engage-service] Installing Windows Service: {} -> {}", SERVICE_NAME, exe_path);
+/// Installs (or idempotently repairs) the Windows Service and starts it.
+/// `service_exe` must be an absolute path; the registered binPath is
+/// `"<service_exe>" --service`. Existing service / already-running are success.
+pub fn install_service(service_exe: &Path) -> Result<(), String> {
+    let bin_path = wide(&service_bin_path(service_exe));
+    let display_name = wide(SERVICE_DISPLAY_NAME);
+    let service_name = wide(SERVICE_NAME);
+    println!(
+        "[engage-service] Installing Windows Service via SCM API: {} -> {}",
+        SERVICE_NAME,
+        service_exe.display()
+    );
 
-    let bin_path = format!("\"{}\" --service", exe_path);
-    let output = std::process::Command::new("sc")
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "DisplayName=",
-            SERVICE_DISPLAY_NAME,
-            "start=",
-            "auto",
-        ])
-        .output()?;
+    unsafe {
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed (win32 {}): {e}", win32_code(&e)))?;
 
-    if output.status.success() {
-        println!("[engage-service] Service installed successfully.");
-    } else {
-        let msg = format!(
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // 1073 = service already exists; keep it and let the caller start it.
-        if !msg.contains("1073") && !msg.to_lowercase().contains("already exists") {
-            return Err(format!("sc create failed: {}", msg.trim()).into());
+        let service = match OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(service) => service,
+            Err(e) if win32_code(&e) == ERROR_SERVICE_DOES_NOT_EXIST.0 => match CreateServiceW(
+                manager,
+                PCWSTR(service_name.as_ptr()),
+                PCWSTR(display_name.as_ptr()),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(bin_path.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                Ok(service) => service,
+                Err(e) if win32_code(&e) == ERROR_SERVICE_EXISTS.0 => {
+                    // Lost a create race with another installer; reconfigure below.
+                    OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_ALL_ACCESS)
+                        .map_err(|e| {
+                            format!(
+                                "OpenServiceW failed after create race (win32 {}): {e}",
+                                win32_code(&e)
+                            )
+                        })?
+                }
+                Err(e) => {
+                    let _ = CloseServiceHandle(manager);
+                    return Err(format!(
+                        "CreateServiceW failed (win32 {}): {e}",
+                        win32_code(&e)
+                    ));
+                }
+            },
+            Err(e) => {
+                let _ = CloseServiceHandle(manager);
+                return Err(format!("OpenServiceW failed (win32 {}): {e}", win32_code(&e)));
+            }
+        };
+
+        // Reconfigure even when the service already existed, so an upgrade
+        // repairs a stale binPath registered by an older installer.
+        if let Err(e) = ChangeServiceConfigW(
+            service,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(bin_path.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            PCWSTR(display_name.as_ptr()),
+        ) {
+            let _ = CloseServiceHandle(service);
+            let _ = CloseServiceHandle(manager);
+            return Err(format!(
+                "ChangeServiceConfigW failed (win32 {}): {e}",
+                win32_code(&e)
+            ));
         }
+
+        let result = match StartServiceW(service, None) {
+            Ok(()) => Ok(()),
+            Err(e) if win32_code(&e) == ERROR_SERVICE_ALREADY_RUNNING.0 => Ok(()),
+            Err(e) => Err(format!(
+                "StartServiceW failed (win32 {}): {e}",
+                win32_code(&e)
+            )),
+        };
+
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(manager);
+        result
     }
-    Ok(())
 }
 
-pub fn uninstall_service() -> Result<(), Box<dyn std::error::Error>> {
-    println!("[engage-service] Uninstalling Windows Service: {}", SERVICE_NAME);
-    let _ = std::process::Command::new("sc")
-        .args(&["stop", SERVICE_NAME])
-        .status();
-
-    let status = std::process::Command::new("sc")
-        .args(&["delete", SERVICE_NAME])
-        .status()?;
-
-    if status.success() {
-        println!("[engage-service] Service removed successfully.");
-    } else {
-        eprintln!("[engage-service] Failed to remove service.");
+/// Starts the installed service. Already-running is success.
+pub fn start_service() -> Result<(), String> {
+    let service_name = wide(SERVICE_NAME);
+    unsafe {
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed (win32 {}): {e}", win32_code(&e)))?;
+        let service = match OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_START) {
+            Ok(service) => service,
+            Err(e) => {
+                let _ = CloseServiceHandle(manager);
+                return Err(format!("OpenServiceW failed (win32 {}): {e}", win32_code(&e)));
+            }
+        };
+        let result = match StartServiceW(service, None) {
+            Ok(()) => Ok(()),
+            Err(e) if win32_code(&e) == ERROR_SERVICE_ALREADY_RUNNING.0 => Ok(()),
+            Err(e) => Err(format!(
+                "StartServiceW failed (win32 {}): {e}",
+                win32_code(&e)
+            )),
+        };
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(manager);
+        result
     }
-    Ok(())
+}
+
+/// Stops the installed service and waits (bounded) for STOPPED.
+pub fn stop_service() -> Result<(), String> {
+    let service_name = wide(SERVICE_NAME);
+    unsafe {
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed (win32 {}): {e}", win32_code(&e)))?;
+        let service = match OpenServiceW(
+            manager,
+            PCWSTR(service_name.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ) {
+            Ok(service) => service,
+            Err(e) => {
+                let _ = CloseServiceHandle(manager);
+                return Err(format!("OpenServiceW failed (win32 {}): {e}", win32_code(&e)));
+            }
+        };
+        let result = stop_and_wait(service);
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(manager);
+        result
+    }
+}
+
+/// Stops (bounded wait for STOPPED) and deletes the installed service.
+/// A service marked for deletion counts as deleted.
+pub fn uninstall_service() -> Result<(), String> {
+    let service_name = wide(SERVICE_NAME);
+    unsafe {
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed (win32 {}): {e}", win32_code(&e)))?;
+        let service = match OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(service) => service,
+            Err(e) => {
+                let _ = CloseServiceHandle(manager);
+                return Err(format!("OpenServiceW failed (win32 {}): {e}", win32_code(&e)));
+            }
+        };
+        let stop_result = stop_and_wait(service);
+        let delete_result = match DeleteService(service) {
+            Ok(()) => Ok(()),
+            Err(e) if win32_code(&e) == ERROR_SERVICE_MARKED_FOR_DELETE.0 => Ok(()),
+            Err(e) => Err(format!("DeleteService failed (win32 {}): {e}", win32_code(&e))),
+        };
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(manager);
+        match (stop_result, delete_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(stop_err), Ok(())) => Err(format!("service deleted; stop reported: {stop_err}")),
+            (_, Err(delete_err)) => Err(delete_err),
+        }
+    }
+}
+
+/// Sends STOP and polls QueryServiceStatus until STOPPED or a 10 s timeout.
+unsafe fn stop_and_wait(service: SC_HANDLE) -> Result<(), String> {
+    let mut status = SERVICE_STATUS::default();
+    match ControlService(service, SERVICE_CONTROL_STOP, &mut status) {
+        Ok(()) => {}
+        Err(e) if win32_code(&e) == ERROR_SERVICE_NOT_ACTIVE.0 => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "ControlService STOP failed (win32 {}): {e}",
+                win32_code(&e)
+            ))
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        QueryServiceStatus(service, &mut status)
+            .map_err(|e| format!("QueryServiceStatus failed (win32 {}): {e}", win32_code(&e)))?;
+        if status.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for the service to reach STOPPED".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Extracts the Win32 code from a windows::core::Error HRESULT.
+fn win32_code(err: &windows::core::Error) -> u32 {
+    (err.code().0 as u32) & 0xFFFF
+}
+
+/// The SCM binPath registered for the service: the quoted service executable
+/// followed by `--service`. Pure so the quoting rules are unit-testable.
+pub fn service_bin_path(service_exe: &Path) -> String {
+    format!("\"{}\" --service", service_exe.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_bin_path;
+    use std::path::Path;
+
+    #[test]
+    fn service_bin_path_quotes_the_exe_and_appends_the_service_flag() {
+        assert_eq!(
+            service_bin_path(Path::new(r"C:\Program Files\ProjectEngage\engage-service.exe")),
+            r#""C:\Program Files\ProjectEngage\engage-service.exe" --service"#
+        );
+    }
+
+    #[test]
+    fn service_bin_path_quotes_even_when_the_path_has_no_spaces() {
+        assert_eq!(
+            service_bin_path(Path::new(r"C:\svc\engage-service.exe")),
+            r#""C:\svc\engage-service.exe" --service"#
+        );
+    }
 }

@@ -1,23 +1,32 @@
 #![windows_subsystem = "windows"]
-//! Project Engage - Single-File Installer
-//! Extracts the embedded binaries to C:\Program Files\ProjectEngage, installs and
-//! starts the Windows Service, enables boot autostart, and registers the app in
+//! Project Engage - Single-File Installer (v2 silent lifecycle)
+//!
+//! Extracts the embedded binaries to C:\Program Files\ProjectEngage, repairs
+//! the Windows Service through the service binary itself (SCM API, idempotent
+//! - no sc.exe), registers the non-elevated tray UI for boot autostart via
+//! HKCU Run, deletes the legacy v1 scheduled task, and registers the app in
 //! Add/Remove Programs. Must run elevated; self-elevates via UAC when not.
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
+    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_HIDE,
 };
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use winreg::RegKey;
 
-const SERVICE_NAME: &str = "ProjectEngage";
 const INSTALL_DIR: &str = r"C:\Program Files\ProjectEngage";
 const ARP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectEngage";
+const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "ProjectEngage";
+const LEGACY_TASK_NAME: &str = "ProjectEngageUI";
+
+/// CREATE_NO_WINDOW: every child process of the installer is windowless.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const UI_EXE: &[u8] = include_bytes!("../../../target/release/engage-ui.exe");
 const SERVICE_EXE: &[u8] = include_bytes!("../../../target/release/engage-service.exe");
@@ -51,6 +60,13 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Builds a Command that starts `program` with no console window.
+fn hidden(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn main() {
     // 1. Self-elevate (writing Program Files + creating a service needs admin)
     if !unsafe { IsUserAnAdmin().as_bool() } {
@@ -63,7 +79,7 @@ fn main() {
                     PCWSTR(wide.as_ptr()),
                     PCWSTR::null(),
                     PCWSTR::null(),
-                    SW_SHOWNORMAL,
+                    SW_HIDE,
                 );
                 if res.0 as usize > 32 {
                     return; // elevated child takes over; this launcher exits
@@ -75,18 +91,27 @@ fn main() {
 
     log_install("installing...");
 
-    // 2. Clear any previous installation so the new binaries can take over
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "ProjectEngage.exe"])
-        .status();
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "engage-service.exe"])
-        .status();
-    let _ = Command::new("sc").args(["stop", SERVICE_NAME]).status();
-    let _ = Command::new("sc").args(["delete", SERVICE_NAME]).status();
+    // 2. Stop + delete any previous service registration through the NEW
+    //    service binary (SCM API, idempotent): extract payload to temp and
+    //    run --uninstall hidden. Failure is fine on a fresh machine.
+    let temp_service = std::env::temp_dir().join("engage-service-install.exe");
+    if let Err(e) = fs::write(&temp_service, SERVICE_EXE) {
+        fail(&format!("Cannot extract service payload to temp: {e}"));
+    }
+    match hidden(temp_service.to_str().unwrap()).arg("--uninstall").status() {
+        Ok(status) if status.success() => {}
+        Ok(_) => log_install("legacy --uninstall reported failure (fresh install?)"),
+        Err(e) => log_install(&format!("legacy --uninstall skipped: {e}")),
+    }
+    let _ = fs::remove_file(&temp_service);
+
+    // 3. Kill running v1 UI/service processes so the files can be replaced.
+    let _ = hidden("taskkill").args(["/F", "/IM", "ProjectEngage.exe"]).status();
+    let _ = hidden("taskkill").args(["/F", "/IM", "engage-service.exe"]).status();
     std::thread::sleep(std::time::Duration::from_millis(700));
 
-    // 3. Extract embedded payload
+    // 4. Extract embedded payload. C:\ProgramData\ProjectEngage (config.json)
+    //    is never touched, so user limits survive upgrades.
     fs::create_dir_all(INSTALL_DIR)
         .unwrap_or_else(|e| fail(&format!("Cannot create {INSTALL_DIR}: {e}")));
     fs::write(format!("{INSTALL_DIR}\\ProjectEngage.exe"), UI_EXE)
@@ -96,60 +121,38 @@ fn main() {
     fs::write(format!("{INSTALL_DIR}\\Uninstall.exe"), UNINSTALL_EXE)
         .unwrap_or_else(|e| fail(&format!("Cannot write Uninstall.exe: {e}")));
 
-    // 4. Install + start the Windows Service (auto-start)
-    let bin_path = format!("\"{INSTALL_DIR}\\engage-service.exe\" --service");
-    let out = Command::new("sc")
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "DisplayName=",
-            "Project Engage Charge Limiter Service",
-            "start=",
-            "auto",
-        ])
+    // 5. Install + start the Windows Service via SCM API (explicit exe path,
+    //    create-or-update, auto-start). Hidden, idempotent.
+    let service_exe = format!("{INSTALL_DIR}\\engage-service.exe");
+    let out = hidden(&service_exe)
+        .arg("--install")
         .output()
-        .unwrap_or_else(|e| fail(&format!("Cannot run sc create: {e}")));
+        .unwrap_or_else(|e| fail(&format!("Cannot run engage-service.exe --install: {e}")));
     if !out.status.success() {
         let msg = format!(
-            "sc create failed: {} {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            "engage-service.exe --install failed ({}): {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
         );
-        fail(msg.trim());
+        fail(&msg);
     }
-    let _ = Command::new("sc").args(["start", SERVICE_NAME]).status();
 
-    // 5. Boot autostart as a highest-privilege scheduled task: the tray UI
-    // starts elevated at logon with no UAC prompt. A HKCU Run entry would
-    // prompt for UAC on every boot because the UI needs admin rights.
-    let _ = Command::new("schtasks")
-        .args([
-            "/create",
-            "/tn",
-            "ProjectEngageUI",
-            "/tr",
-            &format!("\"{INSTALL_DIR}\\ProjectEngage.exe\""),
-            "/sc",
-            "onlogon",
-            "/rl",
-            "highest",
-            "/it",
-            "/f",
-        ])
+    // 6. Boot autostart: HKCU Run entry launches the non-elevated tray UI at
+    //    logon with the user's own token (no UAC, no scheduled task).
+    let ui_exe_quoted = format!("\"{INSTALL_DIR}\\ProjectEngage.exe\"");
+    if let Ok((run, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY_PATH) {
+        let _ = run.set_value(RUN_VALUE_NAME, &ui_exe_quoted);
+    }
+    // Delete the legacy v1 highest-privilege scheduled task.
+    let _ = hidden("schtasks")
+        .args(["/delete", "/tn", LEGACY_TASK_NAME, "/f"])
         .status();
-    // Remove the legacy Run entry so the UI is not started twice at logon.
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok((run, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
-        let _ = run.delete_value("ProjectEngage");
-    }
 
-    // 6. Add/Remove Programs entry
+    // 7. Add/Remove Programs entry
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     if let Ok((arp, _)) = hklm.create_subkey(ARP_KEY) {
         let _ = arp.set_value("DisplayName", &"Project Engage");
-        let _ = arp.set_value("DisplayVersion", &"1.0.0");
+        let _ = arp.set_value("DisplayVersion", &"2.0.0");
         let _ = arp.set_value("Publisher", &"Project Engage");
         let _ = arp.set_value("UninstallString", &format!("\"{INSTALL_DIR}\\Uninstall.exe\""));
         let _ = arp.set_value("DisplayIcon", &format!("\"{INSTALL_DIR}\\ProjectEngage.exe\""));
@@ -158,8 +161,8 @@ fn main() {
 
     log_install("install complete");
 
-    // 7. Launch the app so the user sees it working immediately
-    let _ = Command::new(format!("{INSTALL_DIR}\\ProjectEngage.exe")).spawn();
+    // 8. Launch the tray UI so the user sees it working immediately
+    let _ = hidden(&format!("{INSTALL_DIR}\\ProjectEngage.exe")).spawn();
 
     unsafe {
         let _ = MessageBoxW(

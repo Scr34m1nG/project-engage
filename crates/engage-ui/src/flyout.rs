@@ -3,7 +3,7 @@
 //! Ephemeral lifecycle: Destroys instance on focus loss, returning RAM to ~1 MB.
 
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
-use crate::ipc_client::{send_ipc_request, send_ipc_request_once};
+use crate::ipc_client::send_ipc_request_once;
 use engage_ipc::{BatteryTelemetry, IpcRequest, IpcResponse};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -235,6 +235,47 @@ unsafe fn render_dashboard(hdc: HDC, width: i32, height: i32, status: &IpcRespon
     // 3. HERO TELEMETRY CARD (Y: 54 to 154)
     let hero_rc = RECT { left: 14, top: 54, right: 346, bottom: 154 };
     draw_card(hdc, &hero_rc, COLOR_SURFACE, COLOR_BORDER, 8);
+
+    if !status.success {
+        // Service offline: state the failure plainly instead of rendering a
+        // fake 0% hero and misleading limit cards. M3 redesigns this layout.
+        SelectObject(hdc, font_hero);
+        SetTextColor(hdc, COLOR_AMBER);
+        let mut off_w: Vec<u16> = "SERVICE OFFLINE".encode_utf16().collect();
+        let mut off_rc = RECT { left: 26, top: 66, right: 334, bottom: 106 };
+        DrawTextW(hdc, &mut off_w, &mut off_rc, DT_LEFT | DT_SINGLELINE);
+
+        SelectObject(hdc, font_card_sub);
+        SetTextColor(hdc, COLOR_TEXT_MUTED);
+        let mut msg_w: Vec<u16> = status.message.encode_utf16().collect();
+        let mut msg_rc = RECT { left: 26, top: 108, right: 334, bottom: 126 };
+        DrawTextW(hdc, &mut msg_w, &mut msg_rc, DT_LEFT | DT_SINGLELINE);
+
+        SelectObject(hdc, font_label);
+        SetTextColor(hdc, COLOR_TEXT_MUTED);
+        let mut hint1_rc = RECT { left: 16, top: 180, right: 344, bottom: 196 };
+        let mut hint1_w: Vec<u16> = "Limit not enforced while the service is offline.".encode_utf16().collect();
+        DrawTextW(hdc, &mut hint1_w, &mut hint1_rc, DT_LEFT | DT_SINGLELINE);
+        let mut hint2_rc = RECT { left: 16, top: 196, right: 344, bottom: 212 };
+        let mut hint2_w: Vec<u16> = "Repair from the tray menu (admin) to start the service.".encode_utf16().collect();
+        DrawTextW(hdc, &mut hint2_w, &mut hint2_rc, DT_LEFT | DT_SINGLELINE);
+
+        // Same footer close target as the online layout.
+        let close_rc = RECT { left: 14, top: 432, right: 346, bottom: 474 };
+        draw_card(hdc, &close_rc, COLOR_SURFACE, COLOR_BORDER, 6);
+        SelectObject(hdc, font_label);
+        SetTextColor(hdc, COLOR_TEXT_MUTED);
+        let mut close_w: Vec<u16> = "DISMISS".encode_utf16().collect();
+        DrawTextW(hdc, &mut close_w, &mut close_rc.clone(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        let _ = DeleteObject(font_title);
+        let _ = DeleteObject(font_meta);
+        let _ = DeleteObject(font_hero);
+        let _ = DeleteObject(font_card_head);
+        let _ = DeleteObject(font_card_sub);
+        let _ = DeleteObject(font_label);
+        return;
+    }
 
     // Big Battery Percentage
     SelectObject(hdc, font_hero);
@@ -544,24 +585,24 @@ unsafe extern "system" fn flyout_wnd_proc(
 
             match hit {
                 HIT_70 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 70 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 70 });
                     crate::update_tray_tooltip_global();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 HIT_80 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 80 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 80 });
                     crate::update_tray_tooltip_global();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 HIT_90 => {
-                    let _ = send_ipc_request(&IpcRequest::SetLimit { percent: 90 });
+                    let _ = send_ipc_request_once(&IpcRequest::SetLimit { percent: 90 });
                     crate::update_tray_tooltip_global();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 HIT_ONESHOT => {
-                    if let Ok(st) = send_ipc_request(&IpcRequest::GetStatus) {
+                    if let Ok(st) = send_ipc_request_once(&IpcRequest::GetStatus) {
                         let new_state = !st.one_shot_active;
-                        let _ = send_ipc_request(&IpcRequest::SetOneShotFull { enabled: new_state });
+                        let _ = send_ipc_request_once(&IpcRequest::SetOneShotFull { enabled: new_state });
                         crate::update_tray_tooltip_global();
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -607,7 +648,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             let mem_bitmap = CreateCompatibleBitmap(hdc, width, height);
             let old_bmp = SelectObject(mem_dc, mem_bitmap);
 
-            let status = send_ipc_request(&IpcRequest::GetStatus).unwrap_or_else(|_| IpcResponse::error("Offline"));
+            let status = send_ipc_request_once(&IpcRequest::GetStatus).unwrap_or_else(|_| IpcResponse::error("Service offline"));
             let autostart_on = is_autostart_enabled();
 
             render_dashboard(mem_dc, width, height, &status, autostart_on);

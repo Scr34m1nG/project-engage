@@ -7,7 +7,7 @@ use engage_ipc::{is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -18,6 +18,12 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+
+/// Pipe DACL. SYSTEM and Administrators keep read/write; Interactive Users
+/// (the non-elevated tray UI) get read/write so the UI never needs UAC.
+/// The IPC protocol is a closed enum with no arbitrary command execution.
+const PIPE_SECURITY_DESCRIPTOR_SDDL: &str =
+    r"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)";
 
 pub struct IpcServer {
     running: Arc<AtomicBool>,
@@ -50,13 +56,18 @@ impl IpcServer {
         thread::spawn(move || {
             println!("[engage-service::ipc] Named Pipe Server listening on {}", PIPE_NAME);
 
-            // UI-side clients run elevated (the UI forces UAC), so SYSTEM + Administrators
-            // only: a non-elevated local process loses IPC access on purpose.
+            // UI-side clients run as the invoking user (non-elevated), so the DACL
+            // must grant Interactive Users read/write in addition to SYSTEM and
+            // Administrators.
             let mut p_sd = PSECURITY_DESCRIPTOR::default();
             let mut sa_opt = None;
+            let sddl_wide: Vec<u16> = PIPE_SECURITY_DESCRIPTOR_SDDL
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             unsafe {
                 if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    w!("D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)"),
+                    PCWSTR(sddl_wide.as_ptr()),
                     SDDL_REVISION_1,
                     &mut p_sd,
                     None,
@@ -236,5 +247,18 @@ impl IpcServer {
             telemetry,
             message,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PIPE_SECURITY_DESCRIPTOR_SDDL;
+
+    #[test]
+    fn pipe_sddl_grants_interactive_users_read_write() {
+        assert_eq!(
+            PIPE_SECURITY_DESCRIPTOR_SDDL,
+            r"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)"
+        );
     }
 }
