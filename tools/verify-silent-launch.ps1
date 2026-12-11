@@ -198,7 +198,7 @@ using System.Runtime.InteropServices;
 namespace EngageVerify {
     public static class Native {
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+        public static extern IntPtr FindWindowW(string lpClassName, IntPtr lpWindowName);
     }
 }
 '@
@@ -302,7 +302,7 @@ namespace EngageVerify {
             }
 
             if ($RequireWindow -and -not $windowFound -and $stopwatch.ElapsedMilliseconds -le $windowDeadlineMs) {
-                $handle = [EngageVerify.Native]::FindWindowW($WindowClass, $null)
+                $handle = [EngageVerify.Native]::FindWindowW($WindowClass, [IntPtr]::Zero)
                 if ($handle -ne [IntPtr]::Zero) {
                     $windowFound = $true
                     $summary.windowFound = $true
