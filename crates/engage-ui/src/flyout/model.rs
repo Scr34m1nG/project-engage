@@ -1,5 +1,6 @@
-//! Pure flyout view model: `IpcResponse` plus cached UI state in, control
-//! states out. No Win32 calls, so every copy and gating rule is testable.
+//! Pure flyout view model: `IpcResponse` plus cached UI state in, datasheet
+//! fields and control states out. No Win32 calls, so every copy, field, and
+//! gating rule is testable.
 
 use engage_ipc::{BatteryTelemetry, IpcResponse};
 
@@ -30,13 +31,51 @@ pub enum LimitKind {
     Hidden,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    Protected,
+    Charging,
+    OneShot,
+    OnBattery,
+    Offline,
+    Unsupported,
+}
+
+impl ChipTone {
+    /// Yellow and gray chips take ink text; the rest take paper text.
+    pub fn dark_text(self) -> bool {
+        matches!(self, ChipTone::OnBattery | ChipTone::Unsupported)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataField {
+    pub label: &'static str,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataRow {
+    pub left: DataField,
+    pub right: DataField,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewModel {
     pub percent_text: String,
-    pub state_text: String,
-    pub progress: u8,
-    pub limit_kind: LimitKind,
+    /// `LIMIT 80%` under the hero percentage.
     pub limit_text: String,
+    /// `PROTECTED AT 80%`.
+    pub state_text: String,
+    /// `AC CONNECTED / NOT CHARGING`.
+    pub power_text: String,
+    pub chip_text: String,
+    pub chip_tone: ChipTone,
+    pub version_text: String,
+    pub rows: [DataRow; 4],
+    pub limit_kind: LimitKind,
+    /// Static copy shown in the limit control row (fixed / unsupported).
+    pub limit_note: String,
     pub limit_enabled: bool,
     pub checked_limit: Option<u8>,
     pub one_shot_visible: bool,
@@ -45,6 +84,7 @@ pub struct ViewModel {
     pub autostart_checked: bool,
     pub repair_visible: bool,
     pub info_text: String,
+    pub window_title: String,
 }
 
 pub struct Input<'a> {
@@ -54,6 +94,7 @@ pub struct Input<'a> {
     pub action_error: Option<&'a str>,
     pub telemetry: Option<BatteryTelemetry>,
     pub telemetry_enabled: bool,
+    pub now_unix: u64,
 }
 
 impl Default for Input<'_> {
@@ -65,6 +106,7 @@ impl Default for Input<'_> {
             action_error: None,
             telemetry: None,
             telemetry_enabled: false,
+            now_unix: 0,
         }
     }
 }
@@ -77,7 +119,7 @@ pub fn telemetry_line(enabled: bool, telemetry: Option<BatteryTelemetry>) -> Opt
     }
     let sample = telemetry?;
     let amps = sample.amps()?;
-    Some(format!("{amps:.2} A, {:.1} W", sample.watts()))
+    Some(format!("{amps:.2} A / {:.1} W", sample.watts()))
 }
 
 /// Effective limit the hardware is actually holding. Fixed-toggle controllers
@@ -91,9 +133,29 @@ pub fn effective_limit(status: &IpcResponse) -> u8 {
     }
 }
 
+pub fn version_text(service_version: &str) -> String {
+    if service_version.trim().is_empty() {
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("v{}", service_version.trim())
+    }
+}
+
+pub fn format_last_apply(last_apply_unix: u64, now_unix: u64) -> String {
+    if last_apply_unix == 0 {
+        return "NEVER".to_string();
+    }
+    let age = now_unix.saturating_sub(last_apply_unix);
+    match age {
+        0..=59 => "JUST NOW".to_string(),
+        60..=3599 => format!("{}m AGO", age / 60),
+        _ => format!("{}h AGO", age / 3600),
+    }
+}
+
 fn info_text(input: &Input) -> String {
     if input.pending {
-        return "Applying...".to_string();
+        return "APPLYING...".to_string();
     }
     if let Some(error) = input.action_error {
         return error.to_string();
@@ -101,13 +163,94 @@ fn info_text(input: &Input) -> String {
     telemetry_line(input.telemetry_enabled, input.telemetry).unwrap_or_default()
 }
 
+fn field(label: &'static str, value: impl Into<String>) -> DataField {
+    DataField { label, value: value.into() }
+}
+
+fn row(
+    left: (&'static str, impl Into<String>),
+    right: (&'static str, impl Into<String>),
+) -> DataRow {
+    DataRow {
+        left: field(left.0, left.1),
+        right: field(right.0, right.1),
+    }
+}
+
+fn placeholder_rows() -> [DataRow; 4] {
+    [
+        row(("POWER", "UNKNOWN"), ("CHARGING", "UNKNOWN")),
+        row(("CONTROLLER", "UNKNOWN"), ("CAPABILITY", "UNKNOWN")),
+        row(("LIMIT", "UNKNOWN"), ("ONE-SHOT", "OFF")),
+        row(("LAST APPLY", "NEVER"), ("LAST ERROR", "NONE")),
+    ]
+}
+
+fn controller_value(status: &IpcResponse) -> String {
+    match (status.vendor.trim(), status.model.trim()) {
+        ("", "") => "UNKNOWN".to_string(),
+        ("", model) => model.to_string(),
+        (vendor, "") => vendor.to_string(),
+        (vendor, model) => format!("{vendor} / {model}"),
+    }
+}
+
+fn capability_value(capability: &str) -> String {
+    match limit_capability(capability) {
+        LimitCapability::Variable => "NATIVE VARIABLE".to_string(),
+        LimitCapability::Fixed => "FIXED TOGGLE".to_string(),
+        LimitCapability::Unsupported => {
+            if capability.trim().is_empty() {
+                "UNKNOWN".to_string()
+            } else {
+                capability.trim().to_ascii_uppercase()
+            }
+        }
+    }
+}
+
+fn limit_field(capability: LimitCapability, effective: u8, one_shot: bool) -> String {
+    match capability {
+        LimitCapability::Unsupported => "NOT SUPPORTED".to_string(),
+        LimitCapability::Fixed if !one_shot => format!("{effective}% (HARDWARE CAP)"),
+        _ => format!("{effective}%"),
+    }
+}
+
+fn hero_power(plugged: bool, charging: bool) -> &'static str {
+    if !plugged {
+        "ON BATTERY"
+    } else if charging {
+        "AC CONNECTED / CHARGING"
+    } else {
+        "AC CONNECTED / NOT CHARGING"
+    }
+}
+
+fn hero_state(capability: LimitCapability, effective: u8, status: &IpcResponse) -> String {
+    if status.one_shot_active {
+        return "ONE-SHOT TO 100%".to_string();
+    }
+    match capability {
+        LimitCapability::Unsupported => "PROTECTION UNAVAILABLE".to_string(),
+        _ if status.is_charging => format!("CHARGING TO {effective}%"),
+        _ if status.is_plugged_in => format!("PROTECTED AT {effective}%"),
+        _ => format!("ON BATTERY / LIMIT {effective}%"),
+    }
+}
+
 pub fn build(input: &Input) -> ViewModel {
     let mut vm = ViewModel {
         percent_text: "--".to_string(),
-        state_text: "Connecting to the service...".to_string(),
-        progress: 0,
+        limit_text: "LIMIT --".to_string(),
+        state_text: "CONNECTING TO SERVICE".to_string(),
+        power_text: "WAITING FOR SERVICE".to_string(),
+        chip_text: "CONNECTING".to_string(),
+        chip_tone: ChipTone::Unsupported,
+        version_text: version_text(""),
+        rows: placeholder_rows(),
         limit_kind: LimitKind::Hidden,
-        limit_text: String::new(),
+        limit_note: String::new(),
         limit_enabled: false,
         checked_limit: None,
         one_shot_visible: false,
@@ -116,24 +259,88 @@ pub fn build(input: &Input) -> ViewModel {
         autostart_checked: input.autostart,
         repair_visible: false,
         info_text: info_text(input),
+        window_title: "Project Engage — CONNECTING".to_string(),
     };
 
     let Some(status) = input.status else {
         return vm;
     };
 
+    vm.version_text = version_text(&status.service_version);
     vm.one_shot_checked = status.one_shot_active;
 
     if !status.success {
-        vm.state_text = "Service offline. Limit not enforced.".to_string();
+        vm.chip_text = "OFFLINE".to_string();
+        vm.chip_tone = ChipTone::Offline;
+        vm.state_text = "SERVICE OFFLINE / LIMIT NOT ENFORCED".to_string();
+        vm.power_text = "NO SERVICE".to_string();
+        vm.rows = [
+            row(("POWER", "UNKNOWN"), ("CHARGING", "UNKNOWN")),
+            row(("CONTROLLER", "UNKNOWN"), ("CAPABILITY", "UNKNOWN")),
+            row(("LIMIT", "NOT ENFORCED"), ("ONE-SHOT", "OFF")),
+            row(
+                ("LAST APPLY", "NEVER"),
+                ("LAST ERROR", status.message.clone()),
+            ),
+        ];
         vm.repair_visible = true;
+        vm.window_title = "Project Engage — SERVICE OFFLINE".to_string();
         return vm;
     }
 
-    vm.percent_text = format!("{}%", status.battery_percent);
-    vm.progress = status.battery_percent.min(100);
+    let capability = limit_capability(&status.capability);
+    let effective = effective_limit(status);
+    let power = if status.is_plugged_in {
+        "AC CONNECTED"
+    } else {
+        "ON BATTERY"
+    };
 
-    match limit_capability(&status.capability) {
+    vm.percent_text = format!("{}%", status.battery_percent);
+    vm.limit_text = match capability {
+        LimitCapability::Unsupported => "LIMIT N/A".to_string(),
+        _ => format!("LIMIT {effective}%"),
+    };
+    vm.state_text = hero_state(capability, effective, status);
+    vm.power_text = hero_power(status.is_plugged_in, status.is_charging).to_string();
+
+    let (tone, chip) = if status.one_shot_active {
+        (ChipTone::OneShot, "ONE-SHOT")
+    } else if status.is_charging {
+        (ChipTone::Charging, "CHARGING")
+    } else if status.is_plugged_in {
+        (ChipTone::Protected, "PROTECTED")
+    } else {
+        (ChipTone::OnBattery, "ON BATTERY")
+    };
+    vm.chip_tone = tone;
+    vm.chip_text = chip.to_string();
+
+    vm.rows = [
+        row(
+            ("POWER", power),
+            ("CHARGING", if status.is_charging { "YES" } else { "NO" }),
+        ),
+        row(
+            ("CONTROLLER", controller_value(status)),
+            ("CAPABILITY", capability_value(&status.capability)),
+        ),
+        row(
+            ("LIMIT", limit_field(capability, effective, status.one_shot_active)),
+            ("ONE-SHOT", if status.one_shot_active { "ON" } else { "OFF" }),
+        ),
+        row(
+            ("LAST APPLY", format_last_apply(status.last_apply_unix, input.now_unix)),
+            ("LAST ERROR", status.last_error.clone().unwrap_or_else(|| "NONE".to_string())),
+        ),
+    ];
+
+    vm.window_title = format!(
+        "Project Engage — {}, battery {}%",
+        vm.state_text, status.battery_percent
+    );
+
+    match capability {
         LimitCapability::Variable => {
             vm.limit_kind = LimitKind::Radios;
             vm.limit_enabled = !input.pending;
@@ -148,34 +355,21 @@ pub fn build(input: &Input) -> ViewModel {
         }
         LimitCapability::Fixed => {
             vm.limit_kind = LimitKind::Static;
-            vm.limit_text = format!("Hardware caps at {FIXED_CEILING_PCT}%");
+            vm.limit_note = format!("HARDWARE CAP: {FIXED_CEILING_PCT}%");
             vm.one_shot_visible = true;
             vm.one_shot_enabled = !input.pending;
         }
         LimitCapability::Unsupported => {
-            let reason = if status.capability.is_empty() {
-                "unknown"
-            } else {
-                status.capability.as_str()
-            };
             vm.limit_kind = LimitKind::Static;
-            vm.limit_text = format!("Limit not supported: {reason}");
-            vm.state_text = "Protection unavailable.".to_string();
-            return vm;
+            vm.limit_note = format!(
+                "LIMIT NOT SUPPORTED: {}",
+                capability_value(&status.capability)
+            );
+            vm.chip_tone = ChipTone::Unsupported;
+            vm.chip_text = "UNSUPPORTED".to_string();
+            vm.window_title = "Project Engage — PROTECTION UNAVAILABLE".to_string();
         }
     }
-
-    let effective = effective_limit(status);
-
-    vm.state_text = if status.one_shot_active {
-        "One-shot to 100%.".to_string()
-    } else if status.is_charging {
-        format!("Charging to {effective}%.")
-    } else if status.is_plugged_in {
-        format!("Protected at {effective}%.")
-    } else {
-        format!("On battery. Limit {effective}%.")
-    };
 
     vm
 }
@@ -184,13 +378,11 @@ pub fn build(input: &Input) -> ViewModel {
 mod tests {
     use super::*;
 
-    const ACER_CAP: &str = FIXED_CAPABILITY;
-
     fn status(capability: &str) -> IpcResponse {
         IpcResponse {
             success: true,
-            vendor: "Test".to_string(),
-            model: "Test".to_string(),
+            vendor: "Acer".to_string(),
+            model: "Nitro AN515-45".to_string(),
             capability: capability.to_string(),
             active_limit: 80,
             previous_limit: 80,
@@ -207,12 +399,39 @@ mod tests {
     }
 
     #[test]
-    fn native_variable_protected() {
+    fn datasheet_online_variable() {
         let s = status(VARIABLE_CAPABILITY);
-        let vm = build(&Input { status: Some(&s), autostart: true, ..Input::default() });
+        let vm = build(&Input {
+            status: Some(&s),
+            autostart: true,
+            now_unix: 1_000,
+            ..Input::default()
+        });
+
+        assert_eq!(vm.chip_text, "PROTECTED");
+        assert_eq!(vm.chip_tone, ChipTone::Protected);
+        assert!(!vm.chip_tone.dark_text());
         assert_eq!(vm.percent_text, "78%");
-        assert_eq!(vm.state_text, "Protected at 80%.");
-        assert_eq!(vm.progress, 78);
+        assert_eq!(vm.limit_text, "LIMIT 80%");
+        assert_eq!(vm.state_text, "PROTECTED AT 80%");
+        assert_eq!(vm.power_text, "AC CONNECTED / NOT CHARGING");
+        assert_eq!(vm.version_text, "v2.0.0");
+        assert_eq!(
+            vm.window_title,
+            "Project Engage — PROTECTED AT 80%, battery 78%"
+        );
+
+        assert_eq!(vm.rows[0].left.label, "POWER");
+        assert_eq!(vm.rows[0].left.value, "AC CONNECTED");
+        assert_eq!(vm.rows[0].right.label, "CHARGING");
+        assert_eq!(vm.rows[0].right.value, "NO");
+        assert_eq!(vm.rows[1].left.value, "Acer / Nitro AN515-45");
+        assert_eq!(vm.rows[1].right.value, "NATIVE VARIABLE");
+        assert_eq!(vm.rows[2].left.value, "80%");
+        assert_eq!(vm.rows[2].right.value, "OFF");
+        assert_eq!(vm.rows[3].left.value, "NEVER");
+        assert_eq!(vm.rows[3].right.value, "NONE");
+
         assert_eq!(vm.limit_kind, LimitKind::Radios);
         assert_eq!(vm.checked_limit, Some(80));
         assert!(vm.limit_enabled);
@@ -224,39 +443,183 @@ mod tests {
     }
 
     #[test]
-    fn native_variable_charging() {
+    fn datasheet_charging() {
         let mut s = status(VARIABLE_CAPABILITY);
         s.is_charging = true;
         s.battery_percent = 42;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
-        assert_eq!(vm.state_text, "Charging to 80%.");
+
+        assert_eq!(vm.chip_text, "CHARGING");
+        assert_eq!(vm.chip_tone, ChipTone::Charging);
+        assert_eq!(vm.state_text, "CHARGING TO 80%");
+        assert_eq!(vm.power_text, "AC CONNECTED / CHARGING");
+        assert_eq!(vm.rows[0].right.value, "YES");
         assert_eq!(vm.percent_text, "42%");
-        assert_eq!(vm.progress, 42);
     }
 
     #[test]
-    fn native_variable_one_shot_uses_previous_limit() {
+    fn datasheet_one_shot() {
         let mut s = status(VARIABLE_CAPABILITY);
         s.one_shot_active = true;
         s.previous_limit = 70;
         s.active_limit = 100;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
-        assert_eq!(vm.state_text, "One-shot to 100%.");
+
+        assert_eq!(vm.chip_text, "ONE-SHOT");
+        assert_eq!(vm.chip_tone, ChipTone::OneShot);
+        assert_eq!(vm.state_text, "ONE-SHOT TO 100%");
+        assert_eq!(vm.limit_text, "LIMIT 100%");
+        assert_eq!(vm.rows[2].left.value, "100%");
+        assert_eq!(vm.rows[2].right.value, "ON");
         assert!(vm.one_shot_checked);
         assert_eq!(vm.checked_limit, Some(70));
     }
 
     #[test]
-    fn fixed_toggle_acer_reports_hardware_cap_only() {
-        let mut s = status(ACER_CAP);
+    fn datasheet_fixed_hardware_cap() {
+        let mut s = status(FIXED_CAPABILITY);
         s.active_limit = 90;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "PROTECTED");
+        assert_eq!(vm.limit_text, "LIMIT 80%");
+        assert_eq!(vm.rows[1].right.value, "FIXED TOGGLE");
+        assert_eq!(vm.rows[2].left.value, "80% (HARDWARE CAP)");
+        assert_eq!(vm.state_text, "PROTECTED AT 80%");
         assert_eq!(vm.limit_kind, LimitKind::Static);
-        assert_eq!(vm.limit_text, "Hardware caps at 80%");
+        assert_eq!(vm.limit_note, "HARDWARE CAP: 80%");
         assert_eq!(vm.checked_limit, None);
+        assert!(vm.one_shot_visible);
+    }
+
+    #[test]
+    fn datasheet_unsupported() {
+        let s = status("Simulated");
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "UNSUPPORTED");
+        assert_eq!(vm.chip_tone, ChipTone::Unsupported);
+        assert!(vm.chip_tone.dark_text());
+        assert_eq!(vm.rows[1].right.value, "SIMULATED");
+        assert_eq!(vm.rows[2].left.value, "NOT SUPPORTED");
+        assert_eq!(vm.limit_text, "LIMIT N/A");
+        assert_eq!(vm.state_text, "PROTECTION UNAVAILABLE");
+        assert_eq!(vm.limit_note, "LIMIT NOT SUPPORTED: SIMULATED");
+        assert_eq!(vm.limit_kind, LimitKind::Static);
+        assert!(!vm.one_shot_visible);
+        assert!(!vm.repair_visible);
+        assert_eq!(vm.window_title, "Project Engage — PROTECTION UNAVAILABLE");
+    }
+
+    #[test]
+    fn datasheet_offline() {
+        let s = IpcResponse::error("Service offline");
+        let vm = build(&Input {
+            status: Some(&s),
+            autostart: true,
+            ..Input::default()
+        });
+
+        assert_eq!(vm.chip_text, "OFFLINE");
+        assert_eq!(vm.chip_tone, ChipTone::Offline);
+        assert_eq!(vm.percent_text, "--");
+        assert_eq!(vm.limit_text, "LIMIT --");
+        assert_eq!(vm.state_text, "SERVICE OFFLINE / LIMIT NOT ENFORCED");
+        assert_eq!(vm.power_text, "NO SERVICE");
+        assert_eq!(vm.rows[0].left.value, "UNKNOWN");
+        assert_eq!(vm.rows[2].left.value, "NOT ENFORCED");
+        assert_eq!(vm.rows[3].right.value, "Service offline");
+        assert_eq!(vm.limit_kind, LimitKind::Hidden);
+        assert!(!vm.one_shot_visible);
+        assert!(vm.repair_visible);
+        assert!(vm.autostart_checked);
+        assert_eq!(vm.version_text, "v2.0.0");
+        assert_eq!(vm.window_title, "Project Engage — SERVICE OFFLINE");
+    }
+
+    #[test]
+    fn on_battery_chip_is_yellow() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.is_plugged_in = false;
+        s.battery_percent = 61;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "ON BATTERY");
+        assert_eq!(vm.chip_tone, ChipTone::OnBattery);
+        assert!(vm.chip_tone.dark_text());
+        assert_eq!(vm.state_text, "ON BATTERY / LIMIT 80%");
+        assert_eq!(vm.power_text, "ON BATTERY");
+        assert_eq!(vm.rows[0].left.value, "ON BATTERY");
+        assert_eq!(vm.rows[0].right.value, "NO");
+    }
+
+    #[test]
+    fn last_apply_formatting() {
+        assert_eq!(format_last_apply(0, 1_000), "NEVER");
+        assert_eq!(format_last_apply(970, 1_000), "JUST NOW");
+        assert_eq!(format_last_apply(880, 1_000), "2m AGO");
+        assert_eq!(format_last_apply(2_700, 10_000), "2h AGO");
+    }
+
+    #[test]
+    fn last_error_field_shows_service_error() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.last_error = Some("WMI access denied".to_string());
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.rows[3].right.label, "LAST ERROR");
+        assert_eq!(vm.rows[3].right.value, "WMI access denied");
+
+        s.last_error = None;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.rows[3].right.value, "NONE");
+    }
+
+    #[test]
+    fn telemetry_info_line_uses_slash() {
+        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
+        assert_eq!(
+            telemetry_line(true, Some(sample)).as_deref(),
+            Some("1.42 A / 23.6 W")
+        );
+        let no_voltage = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 0 };
+        assert_eq!(telemetry_line(true, Some(no_voltage)), None);
+        assert_eq!(telemetry_line(true, None), None);
+        assert_eq!(telemetry_line(false, Some(sample)), None);
+    }
+
+    #[test]
+    fn telemetry_line_used_when_nothing_else_is_pending() {
+        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
+        let vm = build(&Input {
+            telemetry: Some(sample),
+            telemetry_enabled: true,
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "1.42 A / 23.6 W");
+    }
+
+    #[test]
+    fn pending_shows_applying_and_disables_controls() {
+        let s = status(VARIABLE_CAPABILITY);
+        let vm = build(&Input {
+            status: Some(&s),
+            pending: true,
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "APPLYING...");
         assert!(!vm.limit_enabled);
-        assert_eq!(vm.state_text, "Protected at 80%.");
-        assert!(vm.one_shot_visible && vm.one_shot_enabled);
+        assert!(!vm.one_shot_enabled);
+    }
+
+    #[test]
+    fn action_error_is_shown() {
+        let s = status(VARIABLE_CAPABILITY);
+        let vm = build(&Input {
+            status: Some(&s),
+            action_error: Some("Failed to set limit"),
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "Failed to set limit");
     }
 
     #[test]
@@ -276,103 +639,15 @@ mod tests {
     }
 
     #[test]
-    fn offline_disables_limit_and_one_shot_and_shows_repair() {
-        let s = IpcResponse::error("Service offline");
-        let vm = build(&Input { status: Some(&s), ..Input::default() });
-        assert_eq!(vm.state_text, "Service offline. Limit not enforced.");
-        assert_eq!(vm.percent_text, "--");
-        assert_eq!(vm.progress, 0);
-        assert_eq!(vm.limit_kind, LimitKind::Hidden);
-        assert!(!vm.limit_enabled);
-        assert!(!vm.one_shot_visible);
-        assert!(vm.repair_visible);
-        assert_eq!(vm.checked_limit, None);
-    }
-
-    #[test]
-    fn autostart_stays_available_while_offline() {
-        let s = IpcResponse::error("Service offline");
-        let vm = build(&Input { status: Some(&s), autostart: true, ..Input::default() });
-        assert!(vm.autostart_checked);
-        assert!(vm.repair_visible);
-    }
-
-    #[test]
-    fn unsupported_capability_reports_reason() {
-        let s = status("Simulated");
-        let vm = build(&Input { status: Some(&s), ..Input::default() });
-        assert_eq!(vm.limit_kind, LimitKind::Static);
-        assert_eq!(vm.limit_text, "Limit not supported: Simulated");
-        assert_eq!(vm.state_text, "Protection unavailable.");
-        assert!(!vm.one_shot_visible);
-        assert!(!vm.repair_visible);
-    }
-
-    #[test]
-    fn empty_capability_is_reported_as_unknown() {
-        let s = status("");
-        let vm = build(&Input { status: Some(&s), ..Input::default() });
-        assert_eq!(vm.limit_text, "Limit not supported: unknown");
-    }
-
-    #[test]
-    fn telemetry_line_formats_amps_and_watts() {
-        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
-        assert_eq!(
-            telemetry_line(true, Some(sample)).as_deref(),
-            Some("1.42 A, 23.6 W")
-        );
-    }
-
-    #[test]
-    fn telemetry_line_missing_amps_is_hidden() {
-        let no_voltage = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 0 };
-        assert_eq!(telemetry_line(true, Some(no_voltage)), None);
-        assert_eq!(telemetry_line(true, None), None);
-        assert_eq!(
-            telemetry_line(false, Some(BatteryTelemetry { rate_mw: 1, voltage_mv: 1 })),
-            None
-        );
-    }
-
-    #[test]
-    fn pending_shows_applying_and_disables_controls() {
-        let s = status(VARIABLE_CAPABILITY);
-        let vm = build(&Input { status: Some(&s), pending: true, ..Input::default() });
-        assert_eq!(vm.info_text, "Applying...");
-        assert!(!vm.limit_enabled);
-        assert!(!vm.one_shot_enabled);
-        assert!(!vm.autostart_checked);
-    }
-
-    #[test]
-    fn action_error_is_shown_over_telemetry() {
-        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
-        let vm = build(&Input {
-            telemetry: Some(sample),
-            telemetry_enabled: true,
-            action_error: Some("Failed to set limit"),
-            ..Input::default()
-        });
-        assert_eq!(vm.info_text, "Failed to set limit");
-    }
-
-    #[test]
-    fn telemetry_line_is_used_when_nothing_else_is_pending() {
-        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
-        let vm = build(&Input {
-            telemetry: Some(sample),
-            telemetry_enabled: true,
-            ..Input::default()
-        });
-        assert_eq!(vm.info_text, "1.42 A, 23.6 W");
-    }
-
-    #[test]
     fn connecting_state_when_no_sample_yet() {
         let vm = build(&Input::default());
-        assert_eq!(vm.state_text, "Connecting to the service...");
+        assert_eq!(vm.chip_text, "CONNECTING");
+        assert_eq!(vm.chip_tone, ChipTone::Unsupported);
+        assert_eq!(vm.state_text, "CONNECTING TO SERVICE");
+        assert_eq!(vm.rows[0].left.value, "UNKNOWN");
+        assert_eq!(vm.rows[3].left.value, "NEVER");
         assert_eq!(vm.limit_kind, LimitKind::Hidden);
         assert!(!vm.repair_visible);
+        assert_eq!(vm.window_title, "Project Engage — CONNECTING");
     }
 }

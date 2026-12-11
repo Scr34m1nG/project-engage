@@ -1,9 +1,10 @@
-//! Functional flyout built from native Win32 controls.
+//! Neo-brutalist datasheet flyout built from native Win32 controls.
 //!
-//! The window owns child BUTTON / STATIC / msctls_progress32 controls and
-//! paints only its background. It never performs IPC: the sampler thread owns
-//! the pipe and posts `WM_APP_STATUS` / `WM_APP_ACTION_DONE`, and every control
-//! update reads the sampler cache.
+//! The parent paints the paper, hard shadow, card border, section rules, grid
+//! lines, header blocks, and chip. Every text value and control is a real
+//! child HWND, so keyboard and UI Automation keep working. It never performs
+//! IPC: the sampler thread owns the pipe and posts `WM_APP_STATUS` /
+//! `WM_APP_ACTION_DONE`.
 
 mod layout;
 pub mod model;
@@ -12,37 +13,42 @@ use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::sampler;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, FillRect, GetSysColor, GetSysColorBrush,
-    SetBkColor, SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, HBRUSH, HDC, HFONT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, EndPaint,
+    FillRect, GetSysColor, GetSysColorBrush, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_CENTER, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, ICC_BAR_CLASSES, ICC_PROGRESS_CLASS,
-    INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC, PBM_SETPOS, PBM_SETRANGE32,
+    BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow, IsChild,
-    IsWindowVisible, LoadCursorW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED,
-    BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON, HMENU, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, IsChild, IsWindowVisible,
+    LoadCursorW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
+    BS_AUTORADIOBUTTON, BS_OWNERDRAW, HMENU, IDC_ARROW, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("EngageCyberFlyoutClass");
 const WINDOW_TITLE: PCWSTR = w!("Project Engage");
+const REPAIR_LABEL: &str = "REPAIR";
 
 const ID_LIMIT_70: usize = 1001;
 const ID_LIMIT_80: usize = 1002;
@@ -52,12 +58,18 @@ const ID_AUTOSTART: usize = 1005;
 const ID_REPAIR: usize = 1006;
 const IDCANCEL: usize = 2;
 
-const BODY_POINT: i32 = 9;
-const PERCENT_POINT: i32 = 20;
-const REGULAR_WEIGHT: i32 = 400;
-const SEMIBOLD_WEIGHT: i32 = 600;
 const DEFAULT_CHARSET: u32 = 1;
 const CLEARTYPE_QUALITY: u32 = 5;
+
+const PAPER: COLORREF = COLORREF(0x00F2F7F7);
+const INK: COLORREF = COLORREF(0x00111111);
+const BLUE: COLORREF = COLORREF(0x00FF5700);
+const ORANGE: COLORREF = COLORREF(0x001F5AFF);
+const YELLOW: COLORREF = COLORREF(0x0000E5FF);
+const GREEN: COLORREF = COLORREF(0x005A8700);
+const RED: COLORREF = COLORREF(0x00202DD9);
+const GRAY: COLORREF = COLORREF(0x006B6B6B);
+const WHITE: COLORREF = COLORREF(0x00FFFFFF);
 
 /// A tray click that just closed the flyout through focus loss must not reopen
 /// it; the activation change and the tray notification belong to one click.
@@ -66,49 +78,109 @@ const TRAY_CLICK_GUARD_MS: u64 = 400;
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONTROLS: AtomicPtr<Controls> = AtomicPtr::new(ptr::null_mut());
 static CLOSED_BY_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+static REPAIR_VISIBLE: AtomicBool = AtomicBool::new(false);
+static HEADER: Mutex<Option<HeaderState>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq)]
+struct HeaderState {
+    chip_text: String,
+    tone: model::ChipTone,
+    version: String,
+}
+
+struct Palette {
+    paper: COLORREF,
+    ink: COLORREF,
+    blue: COLORREF,
+    orange: COLORREF,
+    yellow: COLORREF,
+    green: COLORREF,
+    red: COLORREF,
+    gray: COLORREF,
+    white: COLORREF,
+}
+
+struct Fonts {
+    title: HFONT,
+    chip: HFONT,
+    version: HFONT,
+    hero_percent: HFONT,
+    hero_limit: HFONT,
+    hero_state: HFONT,
+    hero_power: HFONT,
+    label: HFONT,
+    value: HFONT,
+    info: HFONT,
+    control: HFONT,
+    repair: HFONT,
+}
 
 struct Controls {
     percent: HWND,
+    limit: HWND,
     state: HWND,
-    progress: HWND,
+    power: HWND,
+    labels: [HWND; 8],
+    values: [HWND; 8],
+    info: HWND,
+    note: HWND,
     radios: [HWND; 3],
-    limit_static: HWND,
     one_shot: HWND,
     autostart: HWND,
-    info: HWND,
     repair: HWND,
-    font_body: HFONT,
-    font_percent: HFONT,
+    fonts: Fonts,
+    paper_brush: HBRUSH,
 }
 
 impl Controls {
     unsafe fn new(parent: HWND, instance: HINSTANCE, layout: &layout::Layout, dpi: u32) -> Self {
-        let font_body = create_font(dpi, BODY_POINT, REGULAR_WEIGHT);
-        let font_percent = create_font(dpi, PERCENT_POINT, SEMIBOLD_WEIGHT);
-        let static_style =
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT.0 | SS_NOPREFIX.0 | SS_CENTERIMAGE.0);
+        let fonts = create_fonts(dpi);
+        let paper_brush = CreateSolidBrush(PAPER);
+        let text_style = WS_CHILD
+            | WS_VISIBLE
+            | WINDOW_STYLE(SS_LEFT.0 | SS_NOPREFIX.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0);
 
-        let percent = child(parent, instance, w!("STATIC"), w!("--"), static_style, 0, &layout.percent);
-        let state = child(parent, instance, w!("STATIC"), w!(""), static_style, 0, &layout.state);
-        let progress = child(
-            parent,
-            instance,
-            w!("msctls_progress32"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE,
-            0,
-            &layout.progress,
-        );
-        SendMessageW(progress, PBM_SETRANGE32, WPARAM(0), LPARAM(100));
+        let percent = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.percent);
+        let limit = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.limit);
+        let state = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.state);
+        let power = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.power);
+
+        let mut labels = [HWND::default(); 8];
+        let mut values = [HWND::default(); 8];
+        for r in 0..4 {
+            for c in 0..2 {
+                let i = r * 2 + c;
+                labels[i] = child(
+                    parent,
+                    instance,
+                    w!("STATIC"),
+                    w!(""),
+                    text_style,
+                    0,
+                    &layout.grid_labels[r][c],
+                );
+                values[i] = child(
+                    parent,
+                    instance,
+                    w!("STATIC"),
+                    w!(""),
+                    text_style,
+                    0,
+                    &layout.grid_values[r][c],
+                );
+            }
+        }
+
+        let info = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.info);
+        let note = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.limit_note);
 
         let limit_labels = [w!("70%"), w!("80%"), w!("90%")];
         let limit_ids = [ID_LIMIT_70, ID_LIMIT_80, ID_LIMIT_90];
         let mut radios = [HWND::default(); 3];
         for (i, radio) in radios.iter_mut().enumerate() {
-            let mut style = WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
+            let mut style =
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
             if i == 0 {
                 style |= WS_GROUP;
             }
@@ -123,20 +195,11 @@ impl Controls {
             );
         }
 
-        let limit_static = child(
-            parent,
-            instance,
-            w!("STATIC"),
-            w!(""),
-            static_style,
-            0,
-            &layout.limit_row,
-        );
         let one_shot = child(
             parent,
             instance,
             w!("BUTTON"),
-            w!("One-shot to 100%"),
+            w!("ONE-SHOT TO 100%"),
             checkbox_style(),
             ID_ONE_SHOT,
             &layout.one_shot,
@@ -145,42 +208,36 @@ impl Controls {
             parent,
             instance,
             w!("BUTTON"),
-            w!("Start at logon"),
+            w!("START AT LOGON"),
             checkbox_style(),
             ID_AUTOSTART,
             &layout.autostart,
-        );
-        let info = child(
-            parent,
-            instance,
-            w!("STATIC"),
-            w!(""),
-            static_style | WINDOW_STYLE(SS_ENDELLIPSIS.0),
-            0,
-            &layout.info,
         );
         let repair = child(
             parent,
             instance,
             w!("BUTTON"),
-            w!("Repair service"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            w!("REPAIR"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
             ID_REPAIR,
             &layout.repair,
         );
 
         let controls = Self {
             percent,
+            limit,
             state,
-            progress,
+            power,
+            labels,
+            values,
+            info,
+            note,
             radios,
-            limit_static,
             one_shot,
             autostart,
-            info,
             repair,
-            font_body,
-            font_percent,
+            fonts,
+            paper_brush,
         };
         apply_fonts(&controls);
         controls
@@ -238,13 +295,13 @@ unsafe fn create_window() {
         Ok(module) => module.into(),
         Err(_) => return,
     };
+    HIGH_CONTRAST.store(high_contrast_on(), Ordering::SeqCst);
 
     let class = WNDCLASSW {
         lpfnWndProc: Some(flyout_wnd_proc),
         hInstance: instance,
         lpszClassName: WINDOW_CLASS,
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut c_void),
         ..Default::default()
     };
     let _ = RegisterClassW(&class);
@@ -271,18 +328,21 @@ unsafe fn create_window() {
 
     let dpi = dpi_of(hwnd);
     let geometry = layout::compute(dpi);
-    let (x, y) = anchor(geometry.width, geometry.height, geometry.margin);
+    let (x, y) = layout::anchor(
+        (geometry.window.w, geometry.window.h),
+        geometry.margin,
+        work_area(),
+    );
     let _ = SetWindowPos(
         hwnd,
         HWND::default(),
         x,
         y,
-        geometry.width,
-        geometry.height,
+        geometry.window.w,
+        geometry.window.h,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
 
-    init_common_controls();
     let controls = Box::into_raw(Box::new(Controls::new(hwnd, instance, &geometry, dpi)));
     CONTROLS.store(controls, Ordering::SeqCst);
 
@@ -300,12 +360,19 @@ unsafe fn create_window() {
 
 unsafe fn refresh_controls() {
     let raw = CONTROLS.load(Ordering::SeqCst);
+    let Some(hwnd) = FlyoutWindow::hwnd() else {
+        return;
+    };
     if raw.is_null() {
         return;
     }
     let controls = &*raw;
     let status = sampler::cached_status();
     let action_error = sampler::last_action_error();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let input = model::Input {
         status: status.as_ref(),
         autostart: is_autostart_enabled(),
@@ -313,16 +380,28 @@ unsafe fn refresh_controls() {
         action_error: action_error.as_deref(),
         telemetry: sampler::cached_telemetry(),
         telemetry_enabled: sampler::telemetry_enabled(),
+        now_unix,
     };
-    apply_model(controls, &model::build(&input));
+    apply_model(hwnd, controls, &model::build(&input));
 }
 
-unsafe fn apply_model(controls: &Controls, vm: &model::ViewModel) {
+unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
     set_text(controls.percent, &vm.percent_text);
+    set_text(controls.limit, &vm.limit_text);
     set_text(controls.state, &vm.state_text);
+    set_text(controls.power, &vm.power_text);
     set_text(controls.info, &vm.info_text);
     set_visible(controls.info, !vm.info_text.is_empty());
-    SendMessageW(controls.progress, PBM_SETPOS, WPARAM(vm.progress as usize), LPARAM(0));
+
+    for r in 0..4 {
+        for c in 0..2 {
+            let i = r * 2 + c;
+            let row = &vm.rows[r];
+            let field = if c == 0 { &row.left } else { &row.right };
+            set_text(controls.labels[i], field.label);
+            set_text(controls.values[i], &field.value);
+        }
+    }
 
     let radios = vm.limit_kind == model::LimitKind::Radios;
     for (i, radio) in controls.radios.iter().enumerate() {
@@ -333,10 +412,9 @@ unsafe fn apply_model(controls: &Controls, vm: &model::ViewModel) {
         }
     }
 
-    set_visible(controls.limit_static, vm.limit_kind == model::LimitKind::Static);
-    if vm.limit_kind == model::LimitKind::Static {
-        set_text(controls.limit_static, &vm.limit_text);
-    }
+    let note = vm.limit_kind == model::LimitKind::Static;
+    set_text(controls.note, &vm.limit_note);
+    set_visible(controls.note, note);
 
     set_visible(controls.one_shot, vm.one_shot_visible);
     if vm.one_shot_visible {
@@ -347,6 +425,25 @@ unsafe fn apply_model(controls: &Controls, vm: &model::ViewModel) {
     set_checked(controls.autostart, vm.autostart_checked);
 
     set_visible(controls.repair, vm.repair_visible);
+    REPAIR_VISIBLE.store(vm.repair_visible, Ordering::SeqCst);
+
+    set_text(hwnd, &vm.window_title);
+
+    let next = HeaderState {
+        chip_text: vm.chip_text.clone(),
+        tone: vm.chip_tone,
+        version: vm.version_text.clone(),
+    };
+    let mut changed = false;
+    if let Ok(mut slot) = HEADER.lock() {
+        if slot.as_ref() != Some(&next) {
+            *slot = Some(next);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
 }
 
 unsafe fn relayout(hwnd: HWND) {
@@ -358,49 +455,115 @@ unsafe fn relayout(hwnd: HWND) {
     let dpi = dpi_of(hwnd);
     let geometry = layout::compute(dpi);
 
-    let old_body = controls.font_body;
-    let old_percent = controls.font_percent;
-    controls.font_body = create_font(dpi, BODY_POINT, REGULAR_WEIGHT);
-    controls.font_percent = create_font(dpi, PERCENT_POINT, SEMIBOLD_WEIGHT);
+    let old = std::mem::replace(&mut controls.fonts, create_fonts(dpi));
     apply_fonts(controls);
 
     let place = |hwnd: HWND, rect: &layout::Rect| {
         let _ = MoveWindow(hwnd, rect.x, rect.y, rect.w, rect.h, true);
     };
     place(controls.percent, &geometry.percent);
+    place(controls.limit, &geometry.limit);
     place(controls.state, &geometry.state);
-    place(controls.progress, &geometry.progress);
-    place(controls.limit_static, &geometry.limit_row);
-    place(controls.one_shot, &geometry.one_shot);
-    place(controls.autostart, &geometry.autostart);
+    place(controls.power, &geometry.power);
     place(controls.info, &geometry.info);
-    place(controls.repair, &geometry.repair);
+    place(controls.note, &geometry.limit_note);
+    for r in 0..4 {
+        for c in 0..2 {
+            let i = r * 2 + c;
+            place(controls.labels[i], &geometry.grid_labels[r][c]);
+            place(controls.values[i], &geometry.grid_values[r][c]);
+        }
+    }
     for (radio, rect) in controls.radios.iter().zip(geometry.radios.iter()) {
         place(*radio, rect);
     }
+    place(controls.one_shot, &geometry.one_shot);
+    place(controls.autostart, &geometry.autostart);
+    place(controls.repair, &geometry.repair);
 
-    let _ = DeleteObject(old_body);
-    let _ = DeleteObject(old_percent);
+    delete_fonts(&old);
+    let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn apply_fonts(controls: &Controls) {
-    let body_targets = [
-        controls.percent,
-        controls.state,
-        controls.progress,
-        controls.limit_static,
-        controls.one_shot,
-        controls.autostart,
-        controls.info,
-        controls.repair,
+    let f = &controls.fonts;
+    let plain = [
+        (controls.limit, f.hero_limit),
+        (controls.state, f.hero_state),
+        (controls.power, f.hero_power),
+        (controls.info, f.info),
+        (controls.note, f.control),
+        (controls.one_shot, f.control),
+        (controls.autostart, f.control),
+        (controls.repair, f.repair),
     ];
-    for hwnd in body_targets {
-        set_font(hwnd, controls.font_body);
+    for (hwnd, font) in plain {
+        set_font(hwnd, font);
+    }
+    set_font(controls.percent, f.hero_percent);
+    for i in 0..8 {
+        set_font(controls.labels[i], f.label);
+        set_font(controls.values[i], f.value);
     }
     for radio in controls.radios {
-        set_font(radio, controls.font_body);
+        set_font(radio, f.control);
     }
-    set_font(controls.percent, controls.font_percent);
+}
+
+unsafe fn create_fonts(dpi: u32) -> Fonts {
+    Fonts {
+        title: create_font(dpi, 9, 400, w!("Arial Black")),
+        chip: create_font(dpi, 9, 400, w!("Arial Black")),
+        version: create_font(dpi, 8, 700, w!("Consolas")),
+        hero_percent: create_font(dpi, 30, 400, w!("Arial Black")),
+        hero_limit: create_font(dpi, 10, 700, w!("Consolas")),
+        hero_state: create_font(dpi, 10, 400, w!("Arial Black")),
+        hero_power: create_font(dpi, 8, 400, w!("Consolas")),
+        label: create_font(dpi, 8, 700, w!("Consolas")),
+        value: create_font(dpi, 10, 600, w!("Segoe UI")),
+        info: create_font(dpi, 9, 700, w!("Consolas")),
+        control: create_font(dpi, 9, 600, w!("Segoe UI")),
+        repair: create_font(dpi, 11, 400, w!("Arial Black")),
+    }
+}
+
+unsafe fn delete_fonts(fonts: &Fonts) {
+    for font in [
+        fonts.title,
+        fonts.chip,
+        fonts.version,
+        fonts.hero_percent,
+        fonts.hero_limit,
+        fonts.hero_state,
+        fonts.hero_power,
+        fonts.label,
+        fonts.value,
+        fonts.info,
+        fonts.control,
+        fonts.repair,
+    ] {
+        let _ = DeleteObject(font);
+    }
+}
+
+unsafe fn create_font(dpi: u32, point: i32, weight: i32, face: PCWSTR) -> HFONT {
+    let height = -((point * dpi as i32 + 36) / 72);
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        0,
+        0,
+        CLEARTYPE_QUALITY,
+        0,
+        face,
+    )
 }
 
 unsafe fn child(
@@ -431,26 +594,6 @@ unsafe fn child(
 
 fn checkbox_style() -> WINDOW_STYLE {
     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)
-}
-
-unsafe fn create_font(dpi: u32, point: i32, weight: i32) -> HFONT {
-    let height = -((point * dpi as i32 + 36) / 72);
-    CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        0,
-        0,
-        CLEARTYPE_QUALITY,
-        0,
-        w!("Segoe UI"),
-    )
 }
 
 unsafe fn set_font(hwnd: HWND, font: HFONT) {
@@ -489,31 +632,250 @@ fn dpi_of(hwnd: HWND) -> u32 {
     }
 }
 
-fn anchor(width: i32, height: i32, margin: i32) -> (i32, i32) {
-    let mut work_area = RECT::default();
+fn work_area() -> layout::Rect {
+    let mut wr = RECT::default();
     let ok = unsafe {
         SystemParametersInfoW(
             windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
             0,
-            Some(&mut work_area as *mut _ as *mut c_void),
+            Some(&mut wr as *mut _ as *mut c_void),
             Default::default(),
         )
     };
     if ok.is_err() {
-        return (0, 0);
+        return layout::Rect::default();
     }
-    (
-        (work_area.right - width - margin).max(0),
-        (work_area.bottom - height - margin).max(0),
-    )
+    layout::Rect {
+        x: wr.left,
+        y: wr.top,
+        w: wr.right - wr.left,
+        h: wr.bottom - wr.top,
+    }
 }
 
-fn init_common_controls() {
-    let icc = INITCOMMONCONTROLSEX {
-        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: INITCOMMONCONTROLSEX_ICC(ICC_PROGRESS_CLASS.0 | ICC_BAR_CLASSES.0),
+unsafe fn high_contrast_on() -> bool {
+    let mut hc = HIGHCONTRASTW::default();
+    hc.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let ok = SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        hc.cbSize,
+        Some(&mut hc as *mut _ as *mut c_void),
+        Default::default(),
+    );
+    ok.is_ok() && (hc.dwFlags.0 & HCF_HIGHCONTRASTON.0) != 0
+}
+
+unsafe fn palette(high_contrast: bool) -> Palette {
+    if high_contrast {
+        let paper = COLORREF(GetSysColor(COLOR_WINDOW));
+        let ink = COLORREF(GetSysColor(COLOR_WINDOWTEXT));
+        Palette {
+            paper,
+            ink,
+            blue: ink,
+            orange: ink,
+            yellow: paper,
+            green: ink,
+            red: ink,
+            gray: paper,
+            white: paper,
+        }
+    } else {
+        Palette {
+            paper: PAPER,
+            ink: INK,
+            blue: BLUE,
+            orange: ORANGE,
+            yellow: YELLOW,
+            green: GREEN,
+            red: RED,
+            gray: GRAY,
+            white: WHITE,
+        }
+    }
+}
+
+fn tone_color(tone: model::ChipTone, p: &Palette) -> COLORREF {
+    match tone {
+        model::ChipTone::Protected => p.green,
+        model::ChipTone::Charging => p.blue,
+        model::ChipTone::OneShot => p.orange,
+        model::ChipTone::OnBattery => p.yellow,
+        model::ChipTone::Offline => p.red,
+        model::ChipTone::Unsupported => p.gray,
+    }
+}
+
+fn win_rect(rect: &layout::Rect) -> RECT {
+    RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    }
+}
+
+fn inset(rect: &layout::Rect, px: i32) -> layout::Rect {
+    layout::Rect {
+        x: rect.x + px,
+        y: rect.y + px,
+        w: rect.w - px * 2,
+        h: rect.h - px * 2,
+    }
+}
+
+unsafe fn fill(hdc: HDC, rect: &layout::Rect, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    let r = win_rect(rect);
+    FillRect(hdc, &r, brush);
+    let _ = DeleteObject(brush);
+}
+
+unsafe fn fill_bordered(
+    hdc: HDC,
+    rect: &layout::Rect,
+    fill_color: COLORREF,
+    border_color: COLORREF,
+    border: i32,
+) {
+    fill(hdc, rect, border_color);
+    fill(hdc, &inset(rect, border), fill_color);
+}
+
+unsafe fn draw_text(
+    hdc: HDC,
+    rect: &layout::Rect,
+    text: &str,
+    font: HFONT,
+    color: COLORREF,
+    align: DRAW_TEXT_FORMAT,
+) {
+    SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut r = win_rect(rect);
+    DrawTextW(hdc, &mut wide, &mut r, align | DT_SINGLELINE | DT_VCENTER);
+}
+
+unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
+    let l = layout::compute(dpi_of(hwnd));
+    let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
+    let line = layout::mul_div(1, dpi_of(hwnd));
+    let border = layout::mul_div(layout::BORDER, dpi_of(hwnd));
+
+    fill(hdc, &l.window, p.paper);
+    fill(hdc, &l.shadow, p.ink);
+    fill(hdc, &l.card, p.ink);
+    fill(hdc, &l.content, p.paper);
+
+    fill(hdc, &l.grid_rule, p.ink);
+    fill(hdc, &l.controls_rule, p.ink);
+    fill(hdc, &l.info_rule, p.ink);
+
+    fill(hdc, &layout::Rect { x: l.grid.x, y: l.grid.y, w: l.grid.w, h: line }, p.ink);
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.grid.x,
+            y: l.grid.bottom() - line,
+            w: l.grid.w,
+            h: line,
+        },
+        p.ink,
+    );
+    fill(hdc, &layout::Rect { x: l.grid.x, y: l.grid.y, w: line, h: l.grid.h }, p.ink);
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.grid.right() - line,
+            y: l.grid.y,
+            w: line,
+            h: l.grid.h,
+        },
+        p.ink,
+    );
+    for r in 1..4 {
+        fill(
+            hdc,
+            &layout::Rect {
+                x: l.grid.x,
+                y: l.grid_cells[r][0].y,
+                w: l.grid.w,
+                h: line,
+            },
+            p.ink,
+        );
+    }
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.grid_cells[0][1].x,
+            y: l.grid.y,
+            w: line,
+            h: l.grid.h,
+        },
+        p.ink,
+    );
+
+    let raw = CONTROLS.load(Ordering::SeqCst);
+    if raw.is_null() {
+        return;
+    }
+    let fonts = &(*raw).fonts;
+    let header = HEADER.lock().ok().and_then(|slot| slot.clone()).unwrap_or(HeaderState {
+        chip_text: "CONNECTING".to_string(),
+        tone: model::ChipTone::Unsupported,
+        version: model::version_text(""),
+    });
+
+    fill_bordered(hdc, &l.title_block, p.yellow, p.ink, border);
+    draw_text(hdc, &l.title_block, "PROJECT ENGAGE", fonts.title, p.ink, DT_CENTER);
+    draw_text(hdc, &l.version, &header.version, fonts.version, p.ink, DT_RIGHT);
+
+    fill_bordered(hdc, &l.chip, tone_color(header.tone, &p), p.ink, border);
+    let chip_text = if header.tone.dark_text() { p.ink } else { p.white };
+    draw_text(hdc, &l.chip, &header.chip_text, fonts.chip, chip_text, DT_CENTER);
+
+    if !REPAIR_VISIBLE.load(Ordering::SeqCst) {
+        fill_bordered(hdc, &l.limit_label, p.yellow, p.ink, border);
+        draw_text(hdc, &l.limit_label, "CHARGE LIMIT", fonts.label, p.ink, DT_CENTER);
+    }
+}
+
+unsafe fn draw_repair(dis: &DRAWITEMSTRUCT) {
+    let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
+    let item = layout::Rect {
+        x: dis.rcItem.left,
+        y: dis.rcItem.top,
+        w: dis.rcItem.right - dis.rcItem.left,
+        h: dis.rcItem.bottom - dis.rcItem.top,
     };
-    let _ = unsafe { InitCommonControlsEx(&icc) };
+    let border = layout::mul_div(layout::BORDER, dpi_of(dis.hwndItem));
+    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let fill_color = if pressed { p.ink } else { p.orange };
+    let text_color = if pressed { p.paper } else { p.ink };
+
+    fill_bordered(dis.hDC, &item, fill_color, p.ink, border);
+
+    let font = {
+        let from_button = HFONT(SendMessageW(dis.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut c_void);
+        if from_button.0.is_null() {
+            let raw = CONTROLS.load(Ordering::SeqCst);
+            if raw.is_null() {
+                return;
+            }
+            (*raw).fonts.repair
+        } else {
+            from_button
+        }
+    };
+    draw_text(dis.hDC, &item, REPAIR_LABEL, font, text_color, DT_CENTER);
+
+    if (dis.itemState.0 & ODS_FOCUS.0) != 0 {
+        let focus = win_rect(&inset(&item, border + layout::mul_div(2, dpi_of(dis.hwndItem))));
+        let _ = DrawFocusRect(dis.hDC, &focus);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -599,11 +961,47 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.CtlID as usize == ID_REPAIR {
+                draw_repair(dis);
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_WINDOW)));
-            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+            let high = HIGH_CONTRAST.load(Ordering::Relaxed);
+            let p = palette(high);
+            SetTextColor(hdc, p.ink);
+            SetBkColor(hdc, p.paper);
+            let brush = if high {
+                GetSysColorBrush(COLOR_WINDOW)
+            } else {
+                let raw = CONTROLS.load(Ordering::SeqCst);
+                if raw.is_null() {
+                    GetSysColorBrush(COLOR_WINDOW)
+                } else {
+                    (*raw).paper_brush
+                }
+            };
+            LRESULT(brush.0 as isize)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = Default::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_sheet(hdc, hwnd);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
+                HIGH_CONTRAST.store(high_contrast_on(), Ordering::SeqCst);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
         }
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
@@ -619,15 +1017,6 @@ unsafe extern "system" fn flyout_wnd_proc(
             relayout(hwnd);
             LRESULT(0)
         }
-        WM_PAINT => {
-            let mut ps = Default::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            FillRect(hdc, &client, GetSysColorBrush(COLOR_WINDOW));
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
         WM_CLOSE => {
             FlyoutWindow::close();
             LRESULT(0)
@@ -636,8 +1025,8 @@ unsafe extern "system" fn flyout_wnd_proc(
             let raw = CONTROLS.swap(ptr::null_mut(), Ordering::SeqCst);
             if !raw.is_null() {
                 let controls = Box::from_raw(raw);
-                let _ = DeleteObject(controls.font_body);
-                let _ = DeleteObject(controls.font_percent);
+                delete_fonts(&controls.fonts);
+                let _ = DeleteObject(controls.paper_brush);
             }
             FLYOUT_HWND.store(0, Ordering::SeqCst);
             sampler::set_flyout_open(false);

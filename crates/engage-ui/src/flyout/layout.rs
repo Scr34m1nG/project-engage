@@ -1,22 +1,33 @@
-//! DPI-scaled geometry for the fixed-size flyout.
+//! DPI-scaled geometry for the neo-brutalist datasheet flyout.
 //!
-//! Pure arithmetic: no Win32 calls, so the layout can be unit-tested on any
+//! Pure arithmetic: no Win32 calls, so the sheet can be unit-tested on any
 //! host. All source values are pixels at 96 DPI and are scaled with
 //! `MulDiv` rounding (nearest, halves up).
+//!
+//! Window = 3 px card border + 400x500 content + 6 px hard shadow = 412x512.
 
-pub const WINDOW_WIDTH: i32 = 360;
-pub const WINDOW_HEIGHT: i32 = 360;
-pub const PADDING: i32 = 16;
-pub const GAP: i32 = 12;
-pub const HIT_TARGET: i32 = 44;
+pub const CONTENT_WIDTH: i32 = 400;
+pub const CONTENT_HEIGHT: i32 = 500;
+pub const BORDER: i32 = 3;
+pub const SHADOW: i32 = 6;
+pub const WINDOW_WIDTH: i32 = CONTENT_WIDTH + BORDER * 2 + SHADOW;
+pub const WINDOW_HEIGHT: i32 = CONTENT_HEIGHT + BORDER * 2 + SHADOW;
+pub const ANCHOR_MARGIN: i32 = 8;
 
-const PERCENT_HEIGHT: i32 = 44;
-const STATE_HEIGHT: i32 = 22;
-const PROGRESS_HEIGHT: i32 = 18;
+const TOP_PAD: i32 = 12;
+const GAP: i32 = 12;
+const HEADER_HEIGHT: i32 = 44;
+const HERO_HEIGHT: i32 = 92;
+const GRID_ROW_HEIGHT: i32 = 36;
+const CONTROL_ROW_HEIGHT: i32 = 44;
 const INFO_HEIGHT: i32 = 20;
-const RADIO_GAP: i32 = 8;
+const INSET: i32 = 4;
+const CELL_PAD_X: i32 = 8;
+const TITLE_BLOCK_WIDTH: i32 = 148;
+const CHIP_WIDTH: i32 = 122;
+const LIMIT_LABEL_WIDTH: i32 = 106;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -25,12 +36,10 @@ pub struct Rect {
 }
 
 impl Rect {
-    #[cfg(test)]
     pub fn right(&self) -> i32 {
         self.x + self.w
     }
 
-    #[cfg(test)]
     pub fn bottom(&self) -> i32 {
         self.y + self.h
     }
@@ -45,20 +54,40 @@ impl Rect {
 }
 
 pub struct Layout {
-    pub width: i32,
-    pub height: i32,
-    pub margin: i32,
+    pub window: Rect,
+    pub card: Rect,
+    pub shadow: Rect,
+    pub content: Rect,
+    /// Section rows are used by the paint pass and the layout tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub header: Rect,
+    pub title_block: Rect,
+    pub chip: Rect,
+    pub version: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub hero: Rect,
     pub percent: Rect,
+    pub limit: Rect,
     pub state: Rect,
-    pub progress: Rect,
-    /// Row shared by the radios, the ceiling/unsupported text, and Repair.
-    pub limit_row: Rect,
+    pub power: Rect,
+    pub grid: Rect,
+    pub grid_cells: [[Rect; 2]; 4],
+    pub grid_labels: [[Rect; 2]; 4],
+    pub grid_values: [[Rect; 2]; 4],
+    pub grid_rule: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub controls: Rect,
+    pub controls_rule: Rect,
+    pub limit_label: Rect,
+    pub limit_note: Rect,
     pub radios: [Rect; 3],
     pub one_shot: Rect,
     pub autostart: Rect,
-    pub info: Rect,
-    /// Offline only; reuses the limit row so the action sits under the status.
+    /// Offline only; replaces the limit and one-shot rows.
     pub repair: Rect,
+    pub info: Rect,
+    pub info_rule: Rect,
+    pub margin: i32,
 }
 
 /// Windows `MulDiv` for positive values: rounds to the nearest pixel.
@@ -66,51 +95,237 @@ pub fn mul_div(px: i32, dpi: u32) -> i32 {
     (px * dpi as i32 + 48) / 96
 }
 
-pub fn compute(dpi: u32) -> Layout {
-    let scale = |v: i32| mul_div(v, dpi);
-    let pad = scale(PADDING);
-    let gap = scale(GAP);
-    let width = scale(WINDOW_WIDTH);
-    let height = scale(WINDOW_HEIGHT);
-    let content = width - pad * 2;
+/// Bottom-right placement clamped to the work area, so a 200% sheet
+/// (1024 px tall) still starts at the work-area top instead of off-screen.
+pub fn anchor(window: (i32, i32), margin: i32, work: Rect) -> (i32, i32) {
+    (
+        (work.right() - window.0 - margin).max(work.x),
+        (work.bottom() - window.1 - margin).max(work.y),
+    )
+}
 
-    let mut y = pad;
-    let mut next_row = |h: i32| {
-        let rect = Rect { x: pad, y, w: content, h: scale(h) };
-        y += rect.h + gap;
-        rect
+pub fn compute(dpi: u32) -> Layout {
+    let s = |v: i32| mul_div(v, dpi);
+
+    let card = Rect {
+        x: 0,
+        y: 0,
+        w: s(CONTENT_WIDTH + BORDER * 2),
+        h: s(CONTENT_HEIGHT + BORDER * 2),
+    };
+    let shadow = Rect {
+        x: s(SHADOW),
+        y: s(SHADOW),
+        w: card.w,
+        h: card.h,
+    };
+    let window = Rect {
+        x: 0,
+        y: 0,
+        w: card.w + s(SHADOW),
+        h: card.h + s(SHADOW),
+    };
+    let content = Rect {
+        x: s(BORDER),
+        y: s(BORDER),
+        w: s(CONTENT_WIDTH),
+        h: s(CONTENT_HEIGHT),
     };
 
-    let percent = next_row(PERCENT_HEIGHT);
-    let state = next_row(STATE_HEIGHT);
-    let progress = next_row(PROGRESS_HEIGHT);
-    let limit_row = next_row(HIT_TARGET);
-    let one_shot = next_row(HIT_TARGET);
-    let autostart = next_row(HIT_TARGET);
-    let info = next_row(INFO_HEIGHT);
+    let header = Rect {
+        x: content.x,
+        y: content.y + s(TOP_PAD),
+        w: content.w,
+        h: s(HEADER_HEIGHT),
+    };
+    let title_block = Rect {
+        x: header.x + s(INSET),
+        y: header.y + s(INSET),
+        w: s(TITLE_BLOCK_WIDTH),
+        h: header.h - s(INSET * 2),
+    };
+    let chip = Rect {
+        x: header.right() - s(INSET) - s(CHIP_WIDTH),
+        y: header.y + s(INSET),
+        w: s(CHIP_WIDTH),
+        h: header.h - s(INSET * 2),
+    };
+    let version = Rect {
+        x: title_block.right() + s(INSET),
+        y: header.y + s(INSET),
+        w: chip.x - title_block.right() - s(INSET * 2),
+        h: header.h - s(INSET * 2),
+    };
 
-    let radio_gap = scale(RADIO_GAP);
-    let radio_width = (content - radio_gap * 2) / 3;
+    let hero = Rect {
+        x: content.x,
+        y: header.bottom() + s(GAP),
+        w: content.w,
+        h: s(HERO_HEIGHT),
+    };
+    let percent = Rect {
+        x: hero.x + s(CELL_PAD_X),
+        y: hero.y + s(2),
+        w: s(220),
+        h: s(44),
+    };
+    let limit = Rect {
+        x: percent.x,
+        y: percent.bottom(),
+        w: percent.w,
+        h: s(14),
+    };
+    let state = Rect {
+        x: percent.x,
+        y: limit.bottom(),
+        w: hero.w - s(CELL_PAD_X * 2),
+        h: s(18),
+    };
+    let power = Rect {
+        x: percent.x,
+        y: state.bottom(),
+        w: hero.w - s(CELL_PAD_X * 2),
+        h: s(14),
+    };
+
+    let grid = Rect {
+        x: content.x,
+        y: hero.bottom() + s(GAP),
+        w: content.w,
+        h: s(GRID_ROW_HEIGHT * 4),
+    };
+    let cell_w = grid.w / 2;
+    let cell_h = grid.h / 4;
+    let mut grid_cells = [[Rect::default(); 2]; 4];
+    let mut grid_labels = [[Rect::default(); 2]; 4];
+    let mut grid_values = [[Rect::default(); 2]; 4];
+    for (r, row) in grid_cells.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            *cell = Rect {
+                x: grid.x + c as i32 * cell_w,
+                y: grid.y + r as i32 * cell_h,
+                w: cell_w,
+                h: cell_h,
+            };
+            grid_labels[r][c] = Rect {
+                x: cell.x + s(CELL_PAD_X),
+                y: cell.y + s(4),
+                w: cell.w - s(CELL_PAD_X * 2),
+                h: s(12),
+            };
+            grid_values[r][c] = Rect {
+                x: cell.x + s(CELL_PAD_X),
+                y: cell.y + s(17),
+                w: cell.w - s(CELL_PAD_X * 2),
+                h: s(17),
+            };
+        }
+    }
+
+    let grid_rule = Rect {
+        x: content.x,
+        y: grid.y - s(6),
+        w: content.w,
+        h: s(3),
+    };
+
+    let controls = Rect {
+        x: content.x,
+        y: grid.bottom() + s(GAP),
+        w: content.w,
+        h: s(CONTROL_ROW_HEIGHT * 3),
+    };
+    let controls_rule = Rect {
+        x: content.x,
+        y: controls.y - s(6),
+        w: content.w,
+        h: s(3),
+    };
+    let limit_label = Rect {
+        x: controls.x + s(INSET),
+        y: controls.y + s(INSET),
+        w: s(LIMIT_LABEL_WIDTH),
+        h: s(CONTROL_ROW_HEIGHT - INSET * 2),
+    };
+
+    let radio_x = controls.x + s(121);
+    let radio_gap = s(INSET);
+    let radio_w = (controls.right() - s(INSET) - radio_x - radio_gap * 2) / 3;
     let radios = [0, 1, 2].map(|i| Rect {
-        x: pad + i * (radio_width + radio_gap),
-        y: limit_row.y,
-        w: radio_width,
-        h: limit_row.h,
+        x: radio_x + i as i32 * (radio_w + radio_gap),
+        y: controls.y,
+        w: radio_w,
+        h: s(CONTROL_ROW_HEIGHT),
     });
+    let limit_note = Rect {
+        x: radio_x,
+        y: controls.y,
+        w: controls.right() - s(INSET) - radio_x,
+        h: s(CONTROL_ROW_HEIGHT),
+    };
+
+    let one_shot = Rect {
+        x: controls.x + s(CELL_PAD_X),
+        y: controls.y + s(CONTROL_ROW_HEIGHT),
+        w: controls.w - s(CELL_PAD_X * 2),
+        h: s(CONTROL_ROW_HEIGHT),
+    };
+    let autostart = Rect {
+        x: one_shot.x,
+        y: controls.y + s(CONTROL_ROW_HEIGHT * 2),
+        w: one_shot.w,
+        h: s(CONTROL_ROW_HEIGHT),
+    };
+    let repair = Rect {
+        x: one_shot.x,
+        y: controls.y,
+        w: one_shot.w,
+        h: s(CONTROL_ROW_HEIGHT),
+    };
+
+    let info = Rect {
+        x: content.x,
+        y: controls.bottom() + s(GAP),
+        w: content.w,
+        h: s(INFO_HEIGHT),
+    };
+    let info_rule = Rect {
+        x: content.x,
+        y: info.y - s(6),
+        w: content.w,
+        h: s(3),
+    };
 
     Layout {
-        width,
-        height,
-        margin: pad,
+        window,
+        card,
+        shadow,
+        content,
+        header,
+        title_block,
+        chip,
+        version,
+        hero,
         percent,
+        limit,
         state,
-        progress,
-        limit_row,
+        power,
+        grid,
+        grid_cells,
+        grid_labels,
+        grid_values,
+        grid_rule,
+        controls,
+        controls_rule,
+        limit_label,
+        limit_note,
         radios,
         one_shot,
         autostart,
+        repair,
         info,
-        repair: limit_row,
+        info_rule,
+        margin: s(ANCHOR_MARGIN),
     }
 }
 
@@ -118,28 +333,66 @@ pub fn compute(dpi: u32) -> Layout {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mul_div_scales_at_96_120_144() {
-        assert_eq!(mul_div(WINDOW_WIDTH, 96), 360);
-        assert_eq!(mul_div(WINDOW_WIDTH, 120), 450);
-        assert_eq!(mul_div(WINDOW_WIDTH, 144), 540);
-        assert_eq!(mul_div(HIT_TARGET, 120), 55);
-        assert_eq!(mul_div(1, 120), 1);
-        assert_eq!(mul_div(3, 120), 4);
+    fn child_rects(l: &Layout) -> Vec<Rect> {
+        let mut rects = vec![
+            l.header,
+            l.title_block,
+            l.chip,
+            l.version,
+            l.hero,
+            l.percent,
+            l.limit,
+            l.state,
+            l.power,
+            l.grid,
+            l.controls,
+            l.limit_label,
+            l.limit_note,
+            l.one_shot,
+            l.autostart,
+            l.repair,
+            l.info,
+        ];
+        for row in &l.grid_cells {
+            rects.extend_from_slice(row);
+        }
+        for row in &l.grid_labels {
+            rects.extend_from_slice(row);
+        }
+        for row in &l.grid_values {
+            rects.extend_from_slice(row);
+        }
+        rects.extend_from_slice(&l.radios);
+        rects
     }
 
     #[test]
-    fn layout_fits_inside_window_at_all_dpis() {
+    fn window_and_shadow_geometry_at_96_dpi() {
+        let l = compute(96);
+        assert_eq!((l.window.w, l.window.h), (412, 512));
+        assert_eq!((l.card.w, l.card.h), (406, 506));
+        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 506 });
+        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 500 });
+        assert_eq!(l.shadow.right(), l.window.w);
+        assert_eq!(l.shadow.bottom(), l.window.h);
+        assert_eq!(l.margin, 8);
+    }
+
+    #[test]
+    fn layout_fits_inside_content_at_all_dpis() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
-            let rows = [l.percent, l.state, l.progress, l.limit_row, l.one_shot, l.autostart, l.info];
-            for rect in rows {
-                assert!(rect.x >= 0 && rect.y >= 0, "negative origin at {dpi} dpi");
-                assert!(rect.right() <= l.width, "row overflows width at {dpi} dpi");
-                assert!(rect.bottom() <= l.height, "row overflows height at {dpi} dpi");
+            for rect in child_rects(&l) {
+                assert!(rect.x >= l.content.x, "left overflow at {dpi} dpi");
+                assert!(rect.y >= l.content.y, "top overflow at {dpi} dpi");
+                assert!(rect.right() <= l.content.right(), "right overflow at {dpi} dpi");
+                assert!(
+                    rect.bottom() <= l.content.bottom(),
+                    "bottom overflow at {dpi} dpi"
+                );
             }
-            assert!(l.repair.right() <= l.width);
-            assert!(l.repair.bottom() <= l.height);
+            assert_eq!(l.window.w, l.card.w + mul_div(SHADOW, dpi));
+            assert_eq!(l.window.h, l.card.h + mul_div(SHADOW, dpi));
         }
     }
 
@@ -147,27 +400,70 @@ mod tests {
     fn layout_rows_do_not_overlap() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
-            let rows = [l.percent, l.state, l.progress, l.limit_row, l.one_shot, l.autostart, l.info];
-            for (i, a) in rows.iter().enumerate() {
-                for b in &rows[i + 1..] {
-                    assert!(!a.overlaps(b), "rows overlap at {dpi} dpi");
+            let sections = [l.header, l.hero, l.grid, l.controls, l.info];
+            for (i, a) in sections.iter().enumerate() {
+                for b in &sections[i + 1..] {
+                    assert!(!a.overlaps(b), "sections overlap at {dpi} dpi");
                 }
             }
-            assert_eq!(l.repair, l.limit_row);
-        }
-    }
-
-    #[test]
-    fn limit_slots_fit_inside_their_row() {
-        for dpi in [96, 120, 144, 192] {
-            let l = compute(dpi);
-            for rect in l.radios {
-                assert!(rect.x >= l.limit_row.x);
-                assert!(rect.right() <= l.limit_row.right());
-                assert_eq!(rect.h, l.limit_row.h);
+            for row in &l.grid_cells {
+                assert!(!row[0].overlaps(&row[1]), "grid cells overlap at {dpi} dpi");
             }
             assert!(!l.radios[0].overlaps(&l.radios[1]));
             assert!(!l.radios[1].overlaps(&l.radios[2]));
         }
+    }
+
+    #[test]
+    fn grid_cells_tile_the_grid() {
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            assert_eq!(l.grid_cells[0][0].x, l.grid.x);
+            assert_eq!(l.grid_cells[0][0].y, l.grid.y);
+            assert_eq!(l.grid_cells[3][1].right(), l.grid.right());
+            assert_eq!(l.grid_cells[3][1].bottom(), l.grid.bottom());
+            for (r, row) in l.grid_cells.iter().enumerate() {
+                for (c, cell) in row.iter().enumerate() {
+                    let label = l.grid_labels[r][c];
+                    let value = l.grid_values[r][c];
+                    assert!(label.x >= cell.x && label.right() <= cell.right());
+                    assert!(value.x >= cell.x && value.right() <= cell.right());
+                    assert!(label.bottom() <= value.y);
+                    assert!(value.bottom() <= cell.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn control_rows_and_radios_fit() {
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            assert!(l.radios[0].x >= l.controls.x);
+            assert!(l.radios[2].right() <= l.controls.right());
+            assert!(l.limit_label.right() <= l.radios[0].x);
+            assert!(l.limit_note.x >= l.limit_label.right());
+            assert!(l.limit_note.right() <= l.controls.right());
+            assert!(l.one_shot.y >= l.controls.y);
+            assert!(l.autostart.y >= l.one_shot.bottom());
+            assert!(l.autostart.bottom() <= l.controls.bottom());
+            assert_eq!(l.repair.y, l.controls.y);
+            assert_eq!(l.repair.h, l.one_shot.h);
+        }
+    }
+
+    #[test]
+    fn anchor_clamps_into_work_area() {
+        let work = Rect { x: 0, y: 0, w: 1920, h: 1032 };
+        assert_eq!(anchor((412, 512), 8, work), (1500, 512));
+
+        let tall = Rect { x: 0, y: 0, w: 1920, h: 1040 };
+        assert_eq!(anchor((824, 1024), 16, tall), (1080, 0));
+
+        let short = Rect { x: 0, y: 0, w: 1920, h: 1030 };
+        assert_eq!(anchor((824, 1024), 16, short), (1080, 0));
+
+        let offset = Rect { x: 100, y: 50, w: 800, h: 600 };
+        assert_eq!(anchor((412, 512), 8, offset), (480, 130));
     }
 }
