@@ -363,11 +363,7 @@ fn tray_tooltip_text() -> String {
             "Project Engage: Service offline (repair from the tray menu)".to_string()
         }
         Some(status) => {
-            let limit = if status.one_shot_active {
-                100
-            } else {
-                status.active_limit
-            };
+            let limit = model::effective_limit(&status);
             let mode = if status.is_charging {
                 "charging"
             } else if status.is_plugged_in {

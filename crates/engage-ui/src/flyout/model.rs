@@ -80,6 +80,17 @@ pub fn telemetry_line(enabled: bool, telemetry: Option<BatteryTelemetry>) -> Opt
     Some(format!("{amps:.2} A, {:.1} W", sample.watts()))
 }
 
+/// Effective limit the hardware is actually holding. Fixed-toggle controllers
+/// cap every non-100% target at their EC ceiling, so a legacy 70/90 config must
+/// never be reported as applied.
+pub fn effective_limit(status: &IpcResponse) -> u8 {
+    if !status.one_shot_active && limit_capability(&status.capability) == LimitCapability::Fixed {
+        FIXED_CEILING_PCT
+    } else {
+        status.active_limit
+    }
+}
+
 fn info_text(input: &Input) -> String {
     if input.pending {
         return "Applying...".to_string();
@@ -137,7 +148,7 @@ pub fn build(input: &Input) -> ViewModel {
         }
         LimitCapability::Fixed => {
             vm.limit_kind = LimitKind::Static;
-            vm.limit_text = format!("Hardware ceiling: {FIXED_CEILING_PCT}%");
+            vm.limit_text = format!("Hardware caps at {FIXED_CEILING_PCT}%");
             vm.one_shot_visible = true;
             vm.one_shot_enabled = !input.pending;
         }
@@ -154,22 +165,16 @@ pub fn build(input: &Input) -> ViewModel {
         }
     }
 
-    let effective_limit = if limit_capability(&status.capability) == LimitCapability::Fixed
-        && !status.one_shot_active
-    {
-        FIXED_CEILING_PCT
-    } else {
-        status.active_limit
-    };
+    let effective = effective_limit(status);
 
     vm.state_text = if status.one_shot_active {
         "One-shot to 100%.".to_string()
     } else if status.is_charging {
-        format!("Charging to {effective_limit}%.")
+        format!("Charging to {effective}%.")
     } else if status.is_plugged_in {
-        format!("Protected at {effective_limit}%.")
+        format!("Protected at {effective}%.")
     } else {
-        format!("On battery. Limit {effective_limit}%.")
+        format!("On battery. Limit {effective}%.")
     };
 
     vm
@@ -242,16 +247,32 @@ mod tests {
     }
 
     #[test]
-    fn fixed_toggle_acer_shows_hardware_ceiling_only() {
+    fn fixed_toggle_acer_reports_hardware_cap_only() {
         let mut s = status(ACER_CAP);
         s.active_limit = 90;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
         assert_eq!(vm.limit_kind, LimitKind::Static);
-        assert_eq!(vm.limit_text, "Hardware ceiling: 80%");
+        assert_eq!(vm.limit_text, "Hardware caps at 80%");
         assert_eq!(vm.checked_limit, None);
         assert!(!vm.limit_enabled);
         assert_eq!(vm.state_text, "Protected at 80%.");
         assert!(vm.one_shot_visible && vm.one_shot_enabled);
+    }
+
+    #[test]
+    fn effective_limit_accounts_for_fixed_capability() {
+        let mut fixed = status(FIXED_CAPABILITY);
+        fixed.active_limit = 90;
+        assert_eq!(effective_limit(&fixed), 80);
+
+        let mut fixed_one_shot = status(FIXED_CAPABILITY);
+        fixed_one_shot.one_shot_active = true;
+        fixed_one_shot.active_limit = 100;
+        assert_eq!(effective_limit(&fixed_one_shot), 100);
+
+        let mut variable = status(VARIABLE_CAPABILITY);
+        variable.active_limit = 90;
+        assert_eq!(effective_limit(&variable), 90);
     }
 
     #[test]

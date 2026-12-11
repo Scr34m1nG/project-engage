@@ -31,14 +31,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsChild, IsWindowVisible,
-    LoadCursorW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_AUTORADIOBUTTON, BS_PUSHBUTTON, HMENU, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_POPUP,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow, IsChild,
+    IsWindowVisible, LoadCursorW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON, HMENU, IDC_ARROW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("EngageCyberFlyoutClass");
@@ -533,8 +533,10 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_ACTIVATE => {
             let event = (wparam.0 & 0xFFFF) as u32;
             if event == WA_INACTIVE {
-                let focus = GetFocus();
-                if focus.0.is_null() || !IsChild(hwnd, focus).as_bool() {
+                // GetFocus can still report a child after another window takes
+                // the foreground; only the foreground owner proves the click
+                // landed inside this flyout.
+                if GetForegroundWindow().0 != hwnd.0 {
                     CLOSED_BY_FOCUS_MS.store(now_ms(), Ordering::SeqCst);
                     FlyoutWindow::close();
                 }
