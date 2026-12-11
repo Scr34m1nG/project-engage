@@ -117,23 +117,19 @@ fn reconcile_once(
         _ => {}
     }
 
-    // 3. Record results under the lock.
+    // 3. Record results under the lock. Every hardware step counts: the
+    // reply is Ok only when all steps succeeded; the first error (in apply
+    // order) is what IPC reports and what last_error keeps.
     let mut first_error: Option<String> = None;
-    let mut primary: Result<(), String> = Ok(());
     for (operation, result) in &steps {
         if let Err(e) = result {
             crate::log_hardware_error(operation, e);
             if first_error.is_none() {
                 first_error = Some(e.clone());
             }
-            if apply_result.is_none() && primary.is_ok() {
-                primary = Err(e.clone());
-            }
         }
     }
-    if let Some(r) = &apply_result {
-        primary = r.clone();
-    }
+    let primary = first_error.clone().map_or(Ok(()), Err);
 
     if let Ok(mut s) = state.lock() {
         s.drain_stop_pending = s.drain_stop_pending.saturating_sub(pending_stops);
@@ -165,13 +161,16 @@ mod tests {
     use std::time::Duration;
 
     /// Controller fake with an in-flight guard: overlapping calls would bump
-    /// `overlaps`, and `fail_apply` simulates a hardware rejection.
+    /// `overlaps`, and the `fail_*` flags simulate hardware rejections.
     struct GuardedController {
         in_flight: AtomicBool,
         overlaps: AtomicU32,
         apply_calls: AtomicU32,
+        stop_drain_calls: AtomicU32,
         last_applied: AtomicU32,
         fail_apply: AtomicBool,
+        fail_charging: AtomicBool,
+        fail_drain_stop: AtomicBool,
     }
 
     impl GuardedController {
@@ -180,8 +179,11 @@ mod tests {
                 in_flight: AtomicBool::new(false),
                 overlaps: AtomicU32::new(0),
                 apply_calls: AtomicU32::new(0),
+                stop_drain_calls: AtomicU32::new(0),
                 last_applied: AtomicU32::new(0),
                 fail_apply: AtomicBool::new(false),
+                fail_charging: AtomicBool::new(false),
+                fail_drain_stop: AtomicBool::new(false),
             }
         }
     }
@@ -217,7 +219,19 @@ mod tests {
             }
         }
         fn set_charging_enabled(&self, _enabled: bool) -> Result<(), String> {
-            Ok(())
+            if self.fail_charging.load(Ordering::SeqCst) {
+                Err("fake charging failure".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        fn stop_drain_to_threshold(&self) -> Result<(), String> {
+            self.stop_drain_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_drain_stop.load(Ordering::SeqCst) {
+                Err("fake drain stop failure".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -324,6 +338,63 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.last_error, None);
         assert!(!s.limit_dirty);
+    }
+
+    #[test]
+    fn charging_failure_after_successful_apply_reports_error() {
+        let controller = Arc::new(GuardedController::new());
+        controller.fail_charging.store(true, Ordering::SeqCst);
+        let state = test_state(controller.clone());
+        {
+            let mut s = state.lock().unwrap();
+            // FixedToggle decision: at target while charging -> SetCharging(false)
+            s.limit_dirty = true;
+            s.last_battery_pct = 80;
+            s.is_plugged_in = true;
+            s.is_charging = true;
+            s.config.active_limit = 80;
+            s.bypass_latch = false;
+        }
+        let executor = HardwareExecutor::spawn(state.clone(), controller.clone());
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        executor.reconcile(Some(tx)).unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert_eq!(reply, Err("fake charging failure".to_string()));
+        let s = state.lock().unwrap();
+        assert_eq!(s.last_error.as_deref(), Some("fake charging failure"));
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(controller.last_applied.load(Ordering::SeqCst), 80);
+        assert!(!s.limit_dirty, "the apply itself succeeded");
+        assert!(s.last_apply_unix > 0);
+    }
+
+    #[test]
+    fn pending_drain_stop_failure_reports_error() {
+        let controller = Arc::new(GuardedController::new());
+        controller.fail_drain_stop.store(true, Ordering::SeqCst);
+        let state = test_state(controller.clone());
+        {
+            let mut s = state.lock().unwrap();
+            // Cancelled drain -> one pending stop; decision yields no action.
+            s.limit_dirty = true;
+            s.drain_stop_pending = 1;
+            s.is_plugged_in = false;
+        }
+        let executor = HardwareExecutor::spawn(state.clone(), controller.clone());
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        executor.reconcile(Some(tx)).unwrap();
+        let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert_eq!(reply, Err("fake drain stop failure".to_string()));
+        let s = state.lock().unwrap();
+        assert_eq!(s.last_error.as_deref(), Some("fake drain stop failure"));
+        assert_eq!(controller.stop_drain_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 1);
+        assert!(!s.limit_dirty);
+        assert_eq!(s.drain_stop_pending, 0);
     }
 
     #[test]
