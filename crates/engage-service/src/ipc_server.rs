@@ -519,6 +519,7 @@ impl IpcServer {
                 active: s.schedule_window_active,
                 target_limit: s.config.schedule.target_limit,
                 next_event_unix: s.schedule_next_event_unix,
+                config: s.config.schedule,
             }),
         }
     }
@@ -534,5 +535,64 @@ mod tests {
             PIPE_SECURITY_DESCRIPTOR_SDDL,
             r"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)"
         );
+    }
+
+    #[test]
+    fn respond_carries_the_saved_schedule_config() {
+        use crate::health::HealthCache;
+        use crate::state::ServiceState;
+        use engage_hal::traits::ChargeController;
+        use engage_hal::vendors::acer::AcerController;
+        use engage_ipc::{AppConfig, ScheduleConfig};
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let schedule = ScheduleConfig {
+            enabled: true,
+            start_minutes: 1350, // 22:30
+            end_minutes: 375,    // 06:15
+            target_limit: 90,
+            restore_limit: 70,
+            days_mask: 0x09, // Monday + Thursday
+        };
+        let controller: Arc<dyn ChargeController> = Arc::new(AcerController::new("Nitro AN515-45"));
+        let state = ServiceState {
+            controller,
+            config: AppConfig { schedule, ..Default::default() },
+            config_path: PathBuf::new(),
+            last_battery_pct: 0,
+            is_plugged_in: false,
+            is_charging: false,
+            prev_plugged_in: false,
+            bypass_latch: false,
+            drain_active: false,
+            drain_stop_pending: 0,
+            limit_dirty: false,
+            last_error: None,
+            last_apply_unix: 0,
+            events: VecDeque::new(),
+            schedule_window_active: true,
+            schedule_manual_override: false,
+            schedule_next_event_unix: 1_800_000_000,
+        };
+
+        let resp = super::IpcServer::respond(
+            &state,
+            78,
+            true,
+            false,
+            None,
+            true,
+            "Status OK".to_string(),
+            &HealthCache::empty_for_tests(),
+        );
+
+        let status = resp.schedule.expect("status carries the schedule");
+        assert!(status.enabled);
+        assert!(status.active);
+        assert_eq!(status.target_limit, 90);
+        assert_eq!(status.next_event_unix, 1_800_000_000);
+        assert_eq!(status.config, schedule);
     }
 }

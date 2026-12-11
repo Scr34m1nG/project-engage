@@ -184,14 +184,19 @@ impl Default for ScheduleConfig {
     }
 }
 
-/// Schedule status for the UI: whether a window is live and when the next
-/// event fires (unix seconds; 0 when the schedule is off).
+/// Schedule status for the UI: whether a window is live, when the next event
+/// fires (unix seconds; 0 when the schedule is off), and the full saved
+/// config so a settings dialog can prefill exactly what is stored.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ScheduleStatus {
     pub enabled: bool,
     pub active: bool,
     pub target_limit: u8,
     pub next_event_unix: u64,
+    /// The saved schedule itself. `#[serde(default)]` keeps old payloads
+    /// (written before this field existed) parsing as the disabled default.
+    #[serde(default)]
+    pub config: ScheduleConfig,
 }
 
 /// Persistent user configuration stored on disk
@@ -488,5 +493,44 @@ mod tests {
     fn test_response_schedule_status_none_by_default() {
         let res = IpcResponse::error("x");
         assert!(res.schedule.is_none());
+    }
+
+    #[test]
+    fn test_schedule_status_roundtrip_includes_config() {
+        let status = ScheduleStatus {
+            enabled: true,
+            active: false,
+            target_limit: 80,
+            next_event_unix: 1_700_000_000,
+            config: ScheduleConfig {
+                enabled: true,
+                start_minutes: 1320,
+                end_minutes: 420,
+                target_limit: 80,
+                restore_limit: 100,
+                days_mask: 0x09,
+            },
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        let parsed: ScheduleStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, status);
+        assert_eq!(parsed.config.start_minutes, 1320);
+        assert_eq!(parsed.config.end_minutes, 420);
+        assert_eq!(parsed.config.days_mask, 0x09);
+    }
+
+    #[test]
+    fn test_schedule_status_without_config_parses_with_default() {
+        // Old payload written before the config was exposed.
+        let json = r#"{"enabled":true,"active":false,"target_limit":80,"next_event_unix":1700000000}"#;
+        let status: ScheduleStatus = serde_json::from_str(json).unwrap();
+        assert!(status.enabled);
+        assert!(!status.active);
+        assert!(!status.config.enabled);
+        assert_eq!(status.config.start_minutes, 1320);
+        assert_eq!(status.config.end_minutes, 420);
+        assert_eq!(status.config.target_limit, 80);
+        assert_eq!(status.config.restore_limit, 100);
+        assert_eq!(status.config.days_mask, 0x7F);
     }
 }

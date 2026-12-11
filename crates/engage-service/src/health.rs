@@ -81,6 +81,19 @@ impl HealthCache {
     }
 }
 
+#[cfg(test)]
+impl HealthCache {
+    /// Test-only: an empty cache with no worker thread, so unit tests never
+    /// touch WMI or the machine's service.log.
+    pub fn empty_for_tests() -> Self {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        Self {
+            cache: Arc::new(Mutex::new(None)),
+            tx,
+        }
+    }
+}
+
 fn worker(rx: mpsc::Receiver<HealthCommand>, cache: Arc<Mutex<Option<(Instant, BatteryHealth)>>>) {
     loop {
         match rx.recv_timeout(REFRESH_INTERVAL) {

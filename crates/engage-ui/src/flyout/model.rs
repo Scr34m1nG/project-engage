@@ -886,6 +886,7 @@ mod tests {
             active,
             target_limit: 80,
             next_event_unix,
+            config: ScheduleConfig::default(),
         }
     }
 
