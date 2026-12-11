@@ -12,6 +12,7 @@ use hardware::HardwareExecutor;
 use ipc_server::IpcServer;
 use power_events::PowerEventListener;
 use state::ServiceState;
+use std::ffi::c_void;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
@@ -23,15 +24,17 @@ use windows::Win32::Foundation::{
     ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_HANDLE,
-    SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP, SERVICE_QUERY_STATUS,
-    SERVICE_START, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    SC_ACTION, SC_ACTION_RESTART, SC_ACTION_TYPE, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_FAILURE_ACTIONSW, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_STATUS,
+    SERVICE_STOPPED, SERVICE_STOP, SERVICE_QUERY_STATUS, SERVICE_START, StartServiceW,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{MSG, PeekMessageW, PM_NOREMOVE, PostThreadMessageW, WM_QUIT};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows_service::{
     define_windows_service,
     service::{
@@ -271,6 +274,14 @@ pub fn install_service(service_exe: &Path) -> Result<(), String> {
             ));
         }
 
+        // Crash recovery (best-effort, before start): restart on failure with
+        // backoff. The repair scheduled task remains the last resort. A
+        // failure here must not fail the install — the service still runs.
+        if let Err(e) = configure_failure_actions(service) {
+            log_hardware_error("failure_actions", &e);
+            println!("[engage-service] failure actions not configured: {e}");
+        }
+
         let result = match StartServiceW(service, None) {
             Ok(()) => Ok(()),
             Err(e) if win32_code(&e) == ERROR_SERVICE_ALREADY_RUNNING.0 => Ok(()),
@@ -284,6 +295,46 @@ pub fn install_service(service_exe: &Path) -> Result<(), String> {
         let _ = CloseServiceHandle(manager);
         result
     }
+}
+
+/// The SCM failure-action spec: restart after 5 s / 10 s / 30 s, reset the
+/// failure count after 1 day. Pure so the values are pinned by a unit test.
+fn failure_actions_spec() -> (u32, Vec<(i32, u32)>) {
+    (
+        86_400,
+        vec![
+            (SC_ACTION_RESTART.0, 5_000),
+            (SC_ACTION_RESTART.0, 10_000),
+            (SC_ACTION_RESTART.0, 30_000),
+        ],
+    )
+}
+
+/// Applies the failure actions through the all-access service handle.
+/// `install_service` owns that handle; the setup installer cannot open the
+/// service with SERVICE_CHANGE_CONFIG (win32 5, Access is denied).
+unsafe fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
+    let (reset_period, actions) = failure_actions_spec();
+    let mut sc_actions: Vec<SC_ACTION> = actions
+        .into_iter()
+        .map(|(kind, delay)| SC_ACTION {
+            Type: SC_ACTION_TYPE(kind),
+            Delay: delay,
+        })
+        .collect();
+    let failure_actions = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: reset_period,
+        lpRebootMsg: PWSTR(std::ptr::null_mut()),
+        lpCommand: PWSTR(std::ptr::null_mut()),
+        cActions: sc_actions.len() as u32,
+        lpsaActions: sc_actions.as_mut_ptr(),
+    };
+    ChangeServiceConfig2W(
+        service,
+        SERVICE_CONFIG_FAILURE_ACTIONS,
+        Some(&failure_actions as *const _ as *const c_void),
+    )
+    .map_err(|e| format!("ChangeServiceConfig2W failed (win32 {}): {e}", win32_code(&e)))
 }
 
 /// Starts the installed service. Already-running is success.
@@ -412,7 +463,7 @@ pub fn service_bin_path(service_exe: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::service_bin_path;
+    use super::{failure_actions_spec, service_bin_path};
     use std::path::Path;
 
     #[test]
@@ -429,5 +480,12 @@ mod tests {
             service_bin_path(Path::new(r"C:\svc\engage-service.exe")),
             r#""C:\svc\engage-service.exe" --service"#
         );
+    }
+
+    #[test]
+    fn failure_actions_spec_restarts_with_backoff_and_resets_after_one_day() {
+        let (reset_period, actions) = failure_actions_spec();
+        assert_eq!(reset_period, 86_400);
+        assert_eq!(actions, vec![(1, 5_000), (1, 10_000), (1, 30_000)]);
     }
 }

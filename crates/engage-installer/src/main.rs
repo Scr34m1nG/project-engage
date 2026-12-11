@@ -11,7 +11,8 @@
 //!   - extracts the payload to `%ProgramFiles%\ProjectEngage` (overwriting
 //!     v1) and backs up `C:\ProgramData\ProjectEngage\config.json` once,
 //!   - registers the service through the SCM API (idempotent create-or-update
-//!     + start) with crash-restart failure actions,
+//!     + start; the service binary configures its own crash-restart failure
+//!     actions through its all-access handle),
 //!   - autostarts the non-elevated UI through HKCU Run,
 //!   - pre-creates the narrow highest-privilege repair task
 //!     `ProjectEngageServiceRepair` (fixed action, onlogon + on demand,
@@ -20,7 +21,6 @@
 //!   - writes the ARP entry, and launches the UI as the shell user through
 //!     the non-elevated shell token (never elevated).
 
-use std::ffi::c_void;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -35,11 +35,9 @@ use windows::Win32::Security::{
     TokenPrimary,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW,
-    QueryServiceStatusEx, SC_ACTION, SC_ACTION_RESTART, SC_ACTION_TYPE, SC_HANDLE,
-    SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_PROCESS,
-    SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_PROCESS, SERVICE_ALL_ACCESS, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
     SERVICE_STOPPED,
 };
 use windows::Win32::System::Threading::{
@@ -226,67 +224,6 @@ fn backup_v1_config_once() {
             Err(e) => log_install(&format!("config backup failed: {e}")),
         }
     }
-}
-
-fn failure_actions_spec() -> (u32, Vec<(i32, u32)>) {
-    (
-        86_400,
-        vec![
-            (SC_ACTION_RESTART.0, 5_000),
-            (SC_ACTION_RESTART.0, 10_000),
-            (SC_ACTION_RESTART.0, 30_000),
-        ],
-    )
-}
-
-/// SCM failure actions: restart after 5 s / 10 s / 30 s, reset after 1 day.
-/// The pre-created repair task remains the last resort.
-unsafe fn configure_failure_actions() -> Result<(), String> {
-    let manager = open_sc_manager()?;
-    let service = match OpenServiceW(
-        manager,
-        PCWSTR(wide(SERVICE_NAME).as_ptr()),
-        SERVICE_CHANGE_CONFIG,
-    ) {
-        Ok(service) => service,
-        Err(e) => {
-            let _ = CloseServiceHandle(manager);
-            return Err(format!(
-                "OpenServiceW failed (win32 {}): {e}",
-                win32_code(&e)
-            ));
-        }
-    };
-
-    let (reset_period, actions) = failure_actions_spec();
-    let mut sc_actions: Vec<SC_ACTION> = actions
-        .into_iter()
-        .map(|(kind, delay)| SC_ACTION {
-            Type: SC_ACTION_TYPE(kind),
-            Delay: delay,
-        })
-        .collect();
-    let failure_actions = SERVICE_FAILURE_ACTIONSW {
-        dwResetPeriod: reset_period,
-        lpRebootMsg: PWSTR(std::ptr::null_mut()),
-        lpCommand: PWSTR(std::ptr::null_mut()),
-        cActions: sc_actions.len() as u32,
-        lpsaActions: sc_actions.as_mut_ptr(),
-    };
-
-    let result = ChangeServiceConfig2W(
-        service,
-        SERVICE_CONFIG_FAILURE_ACTIONS,
-        Some(&failure_actions as *const _ as *const c_void),
-    );
-    let _ = CloseServiceHandle(service);
-    let _ = CloseServiceHandle(manager);
-    result.map_err(|e| {
-        format!(
-            "ChangeServiceConfig2W failed (win32 {}): {e}",
-            win32_code(&e)
-        )
-    })
 }
 
 fn estimated_size_kb(paths: &[PathBuf]) -> u32 {
@@ -644,20 +581,18 @@ fn main() {
     backup_v1_config_once();
 
     // 4. Register + start the service through the SCM API (idempotent),
-    //    retrying while the SCM still reports a stale registration.
+    //    retrying while the SCM still reports a stale registration. The
+    //    service binary also configures its own SCM crash-restart failure
+    //    actions here (best-effort) — the setup installer cannot: opening the
+    //    service with SERVICE_CHANGE_CONFIG from this process is denied.
     install_and_start_service(&install_dir);
 
-    // 5. Restart the service on crash (5 s / 10 s / 30 s, reset after 1 day).
-    if let Err(e) = unsafe { configure_failure_actions() } {
-        log_install(&format!("failure actions not configured: {e}"));
-    }
-
-    // 6. Autostart: HKCU Run launches the non-elevated tray UI with the
+    // 5. Autostart: HKCU Run launches the non-elevated tray UI with the
     //    user's own token (no UAC, no scheduled task).
     set_autostart_run(&install_dir);
     delete_legacy_startup_shortcut();
 
-    // 7. Pre-create the narrow highest-privilege repair task. The UI triggers
+    // 6. Pre-create the narrow highest-privilege repair task. The UI triggers
     //    it with a hidden schtasks /run; Repair never elevates from the UI.
     if let Err(e) = create_repair_task(&install_dir) {
         log_install(&format!("repair task not created: {e}"));
@@ -666,10 +601,10 @@ fn main() {
         ));
     }
 
-    // 8. Add/Remove Programs.
+    // 7. Add/Remove Programs.
     write_arp(&install_dir);
 
-    // 9. Launch the UI as the shell user (non-elevated). If that is not
+    // 8. Launch the UI as the shell user (non-elevated). If that is not
     //    feasible, skip the launch rather than start an elevated tray UI.
     match unsafe { launch_ui_as_shell_user(&install_dir) } {
         Ok(()) => log_install("UI launched as the shell user"),
@@ -683,7 +618,7 @@ fn main() {
 
     log_install("install complete");
 
-    // 10. Done. No further UAC: launch, logon, and repair are all silent.
+    // 9. Done. No further UAC: launch, logon, and repair are all silent.
     let final_text = format!(
         "Project Engage {} has been installed.\n\n\
          • The service is running as LocalSystem\n\
@@ -747,13 +682,6 @@ mod tests {
             autostart_run_value(Path::new(r"C:\Program Files\ProjectEngage")),
             r#""C:\Program Files\ProjectEngage\ProjectEngage.exe""#
         );
-    }
-
-    #[test]
-    fn failure_actions_restart_with_backoff_and_reset_after_one_day() {
-        let (reset_period, actions) = failure_actions_spec();
-        assert_eq!(reset_period, 86_400);
-        assert_eq!(actions, vec![(1, 5_000), (1, 10_000), (1, 30_000)]);
     }
 
     #[test]
