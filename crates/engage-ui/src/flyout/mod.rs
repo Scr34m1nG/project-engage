@@ -8,6 +8,7 @@
 
 mod layout;
 pub mod model;
+mod schedule;
 
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::sampler;
@@ -25,7 +26,12 @@ use windows::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
+use windows::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, TIME_ZONE_ID_DAYLIGHT,
+};
+use windows::Win32::System::Time::{
+    GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED,
@@ -56,6 +62,7 @@ const ID_LIMIT_90: usize = 1003;
 const ID_ONE_SHOT: usize = 1004;
 const ID_AUTOSTART: usize = 1005;
 const ID_REPAIR: usize = 1006;
+const ID_SET_SCHEDULE: usize = 1007;
 const IDCANCEL: usize = 2;
 
 const DEFAULT_CHARSET: u32 = 1;
@@ -126,6 +133,9 @@ struct Controls {
     values: [HWND; 8],
     health_labels: [HWND; 4],
     health_values: [HWND; 4],
+    schedule_state: HWND,
+    schedule_detail: HWND,
+    schedule: HWND,
     info: HWND,
     note: HWND,
     radios: [HWND; 3],
@@ -202,6 +212,34 @@ impl Controls {
             );
         }
 
+        let schedule_state = child(
+            parent,
+            instance,
+            w!("STATIC"),
+            w!(""),
+            text_style,
+            0,
+            &layout.schedule_state,
+        );
+        let schedule_detail = child(
+            parent,
+            instance,
+            w!("STATIC"),
+            w!(""),
+            text_style,
+            0,
+            &layout.schedule_detail,
+        );
+        let schedule = child(
+            parent,
+            instance,
+            w!("BUTTON"),
+            w!("SET SCHEDULE"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+            ID_SET_SCHEDULE,
+            &layout.schedule_button,
+        );
+
         let limit_labels = [w!("70%"), w!("80%"), w!("90%")];
         let limit_ids = [ID_LIMIT_70, ID_LIMIT_80, ID_LIMIT_90];
         let mut radios = [HWND::default(); 3];
@@ -259,6 +297,9 @@ impl Controls {
             values,
             health_labels,
             health_values,
+            schedule_state,
+            schedule_detail,
+            schedule,
             info,
             note,
             radios,
@@ -296,6 +337,7 @@ impl FlyoutWindow {
     }
 
     pub fn close() {
+        schedule::close();
         let raw = FLYOUT_HWND.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -412,6 +454,7 @@ unsafe fn refresh_controls() {
         telemetry_enabled: sampler::telemetry_enabled(),
         diagnostics_pending: sampler::diagnostics_pending(),
         diagnostics_notice: diagnostics_notice.as_deref(),
+        local_offset_seconds: local_offset_seconds(),
         now_unix,
     };
     apply_model(hwnd, controls, &model::build(&input));
@@ -447,6 +490,9 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
     let design = vm.health.design.is_some();
     set_visible(controls.health_labels[3], design);
     set_visible(controls.health_values[3], design);
+
+    set_text(controls.schedule_state, &vm.schedule.state_text);
+    set_text(controls.schedule_detail, &vm.schedule.detail_text);
 
     let radios = vm.limit_kind == model::LimitKind::Radios;
     for (i, radio) in controls.radios.iter().enumerate() {
@@ -512,6 +558,9 @@ unsafe fn relayout(hwnd: HWND) {
     place(controls.power, &geometry.power);
     place(controls.info, &geometry.info);
     place(controls.note, &geometry.limit_note);
+    place(controls.schedule_state, &geometry.schedule_state);
+    place(controls.schedule_detail, &geometry.schedule_detail);
+    place(controls.schedule, &geometry.schedule_button);
     for r in 0..4 {
         for c in 0..2 {
             let i = r * 2 + c;
@@ -542,6 +591,9 @@ unsafe fn apply_fonts(controls: &Controls) {
         (controls.power, f.hero_power),
         (controls.info, f.info),
         (controls.note, f.control),
+        (controls.schedule_state, f.info),
+        (controls.schedule_detail, f.label),
+        (controls.schedule, f.chip),
         (controls.one_shot, f.control),
         (controls.autostart, f.control),
         (controls.repair, f.repair),
@@ -917,6 +969,48 @@ unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
         );
     }
 
+    // Schedule row attached under the health strip.
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.schedule.x,
+            y: l.schedule.y,
+            w: line,
+            h: l.schedule.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.schedule.right() - line,
+            y: l.schedule.y,
+            w: line,
+            h: l.schedule.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.schedule.x,
+            y: l.schedule.bottom() - line,
+            w: l.schedule.w,
+            h: line,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.schedule_button.x - line,
+            y: l.schedule.y,
+            w: line,
+            h: l.schedule.h,
+        },
+        p.ink,
+    );
+
     let raw = CONTROLS.load(Ordering::SeqCst);
     if raw.is_null() {
         return;
@@ -942,7 +1036,7 @@ unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
     }
 }
 
-unsafe fn draw_repair(dis: &DRAWITEMSTRUCT) {
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT, label: &str, fill: COLORREF) {
     let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
     let item = layout::Rect {
         x: dis.rcItem.left,
@@ -952,24 +1046,15 @@ unsafe fn draw_repair(dis: &DRAWITEMSTRUCT) {
     };
     let border = layout::mul_div(layout::BORDER, dpi_of(dis.hwndItem));
     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-    let fill_color = if pressed { p.ink } else { p.orange };
+    let fill_color = if pressed { p.ink } else { fill };
     let text_color = if pressed { p.paper } else { p.ink };
 
     fill_bordered(dis.hDC, &item, fill_color, p.ink, border);
 
-    let font = {
-        let from_button = HFONT(SendMessageW(dis.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut c_void);
-        if from_button.0.is_null() {
-            let raw = CONTROLS.load(Ordering::SeqCst);
-            if raw.is_null() {
-                return;
-            }
-            (*raw).fonts.repair
-        } else {
-            from_button
-        }
-    };
-    draw_text(dis.hDC, &item, REPAIR_LABEL, font, text_color, DT_CENTER);
+    let font = HFONT(SendMessageW(dis.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut c_void);
+    if !font.0.is_null() {
+        draw_text(dis.hDC, &item, label, font, text_color, DT_CENTER);
+    }
 
     if (dis.itemState.0 & ODS_FOCUS.0) != 0 {
         let focus = win_rect(&inset(&item, border + layout::mul_div(2, dpi_of(dis.hwndItem))));
@@ -984,6 +1069,26 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Current local UTC offset in seconds, DST included.
+pub(super) fn local_offset_seconds() -> i32 {
+    let mut info = TIME_ZONE_INFORMATION::default();
+    let id = unsafe { GetTimeZoneInformation(&mut info) };
+    if id == TIME_ZONE_ID_INVALID {
+        return 0;
+    }
+    let minutes = if id == TIME_ZONE_ID_DAYLIGHT {
+        info.Bias + info.DaylightBias
+    } else {
+        info.Bias
+    };
+    -minutes * 60
+}
+
+/// The owned schedule dialog, for the main message loop's dialog dispatch.
+pub fn schedule_dialog_hwnd() -> Option<HWND> {
+    schedule::hwnd()
+}
+
 unsafe extern "system" fn flyout_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -994,6 +1099,11 @@ unsafe extern "system" fn flyout_wnd_proc(
         WM_ACTIVATE => {
             let event = (wparam.0 & 0xFFFF) as u32;
             if event == WA_INACTIVE {
+                // The schedule dialog is an owned popup: its activation must
+                // not close the flyout behind it.
+                if schedule::is_open() {
+                    return LRESULT(0);
+                }
                 // GetFocus can still report a child after another window takes
                 // the foreground; only the foreground owner proves the click
                 // landed inside this flyout.
@@ -1029,6 +1139,9 @@ unsafe extern "system" fn flyout_wnd_proc(
             match id {
                 IDCANCEL => FlyoutWindow::close(),
                 ID_REPAIR => crate::request_service_repair(),
+                ID_SET_SCHEDULE => {
+                    schedule::show(hwnd, sampler::cached_status().and_then(|s| s.schedule));
+                }
                 ID_AUTOSTART => {
                     if let Err(e) = set_autostart_enabled(!is_autostart_enabled()) {
                         sampler::note_error(format!("Autostart failed: {e}"));
@@ -1062,11 +1175,18 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            if dis.CtlID as usize == ID_REPAIR {
-                draw_repair(dis);
-                LRESULT(1)
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+            match dis.CtlID as usize {
+                ID_REPAIR => {
+                    let fill = palette(HIGH_CONTRAST.load(Ordering::Relaxed)).orange;
+                    draw_button(dis, REPAIR_LABEL, fill);
+                    LRESULT(1)
+                }
+                ID_SET_SCHEDULE => {
+                    let fill = palette(HIGH_CONTRAST.load(Ordering::Relaxed)).paper;
+                    draw_button(dis, "SET SCHEDULE", fill);
+                    LRESULT(1)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {

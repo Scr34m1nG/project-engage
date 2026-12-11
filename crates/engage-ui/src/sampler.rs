@@ -6,7 +6,7 @@
 //! `WM_APP_ACTION_DONE`.
 
 use crate::ipc_client::send_ipc_request_once;
-use engage_ipc::{BatteryTelemetry, DiagnosticsSnapshot, IpcRequest, IpcResponse};
+use engage_ipc::{BatteryTelemetry, DiagnosticsSnapshot, IpcRequest, IpcResponse, ScheduleConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -66,6 +66,11 @@ pub fn set_limit(percent: u8) {
 
 pub fn set_one_shot(enabled: bool) {
     submit(IpcRequest::SetOneShotFull { enabled });
+}
+
+/// Saves the daily schedule off the UI thread; validation happens in the dialog.
+pub fn save_schedule(config: ScheduleConfig) {
+    submit(IpcRequest::SetSchedule { config });
 }
 
 /// Requests a diagnostics snapshot and writes it to Documents. Runs on the
@@ -146,13 +151,14 @@ fn worker(rx: Receiver<Command>) {
     loop {
         match rx.recv_timeout(SAMPLE_INTERVAL) {
             Ok(Command::Action(request)) => {
+                let schedule_save = matches!(request, IpcRequest::SetSchedule { .. });
                 let previous = cached_status();
                 let result = send_ipc_request_once(&request);
                 let (status, error) = merge_action_result(previous, result);
                 if let Some(status) = status {
                     store_status(status);
                 }
-                set_action_error(error);
+                set_action_error(error.map(|message| decorate_action_error(schedule_save, message)));
                 PENDING.store(false, Ordering::SeqCst);
                 post(WM_APP_ACTION_DONE);
             }
@@ -205,6 +211,14 @@ pub fn merge_action_result(
         Ok(response) if response.success => (Some(response), None),
         Ok(response) => (previous, Some(response.message)),
         Err(error) => (Some(IpcResponse::error(error.clone())), Some(error)),
+    }
+}
+
+fn decorate_action_error(is_schedule: bool, message: String) -> String {
+    if is_schedule {
+        format!("SCHEDULE FAILED: {message}")
+    } else {
+        message
     }
 }
 
@@ -397,6 +411,18 @@ mod tests {
         assert!(text.contains("  limit applied 80%"));
         assert!(text.contains("Service log (last 50):"));
         assert!(text.contains("  service started"));
+    }
+
+    #[test]
+    fn schedule_failure_is_labelled() {
+        assert_eq!(
+            super::decorate_action_error(true, "invalid IPC JSON".to_string()),
+            "SCHEDULE FAILED: invalid IPC JSON"
+        );
+        assert_eq!(
+            super::decorate_action_error(false, "limit rejected".to_string()),
+            "limit rejected"
+        );
     }
 
     #[test]

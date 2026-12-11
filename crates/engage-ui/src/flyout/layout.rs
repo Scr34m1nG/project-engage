@@ -7,7 +7,7 @@
 //! Window = 3 px card border + 400x500 content + 6 px hard shadow = 412x512.
 
 pub const CONTENT_WIDTH: i32 = 400;
-pub const CONTENT_HEIGHT: i32 = 528;
+pub const CONTENT_HEIGHT: i32 = 572;
 pub const BORDER: i32 = 3;
 pub const SHADOW: i32 = 6;
 pub const WINDOW_WIDTH: i32 = CONTENT_WIDTH + BORDER * 2 + SHADOW;
@@ -20,6 +20,7 @@ const HEADER_HEIGHT: i32 = 44;
 const HERO_HEIGHT: i32 = 92;
 const GRID_ROW_HEIGHT: i32 = 36;
 const HEALTH_HEIGHT: i32 = 28;
+const SCHEDULE_HEIGHT: i32 = 44;
 const CONTROL_ROW_HEIGHT: i32 = 44;
 const INFO_HEIGHT: i32 = 20;
 const INSET: i32 = 4;
@@ -81,6 +82,11 @@ pub struct Layout {
     pub health_cells: [Rect; 4],
     pub health_labels: [Rect; 4],
     pub health_values: [Rect; 4],
+    /// Schedule row attached under the health strip.
+    pub schedule: Rect,
+    pub schedule_state: Rect,
+    pub schedule_detail: Rect,
+    pub schedule_button: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
     pub controls: Rect,
     pub controls_rule: Rect,
@@ -275,13 +281,38 @@ pub fn compute(dpi: u32) -> Layout {
         };
     }
 
+    let schedule = Rect {
+        x: health.x,
+        y: health.bottom(),
+        w: health.w,
+        h: s(SCHEDULE_HEIGHT),
+    };
+    let schedule_button_x = schedule.right() - s(154);
+    let schedule_button = Rect {
+        x: schedule_button_x,
+        y: schedule.y,
+        w: schedule.right() - schedule_button_x,
+        h: schedule.h,
+    };
+    let schedule_state = Rect {
+        x: schedule.x + s(8),
+        y: schedule.y + s(5),
+        w: schedule.w - s(170),
+        h: s(14),
+    };
+    let schedule_detail = Rect {
+        x: schedule_state.x,
+        y: schedule.y + s(22),
+        w: schedule_state.w,
+        h: s(14),
+    };
+
     let controls = Rect {
         x: content.x,
-        y: health.bottom() + s(GAP),
+        y: schedule.bottom() + s(GAP),
         w: content.w,
         h: s(CONTROL_ROW_HEIGHT * 3),
-    };
-    let controls_rule = Rect {
+    };    let controls_rule = Rect {
         x: content.x,
         y: controls.y - s(6),
         w: content.w,
@@ -365,6 +396,10 @@ pub fn compute(dpi: u32) -> Layout {
         health_cells,
         health_labels,
         health_values,
+        schedule,
+        schedule_state,
+        schedule_detail,
+        schedule_button,
         controls,
         controls_rule,
         limit_label,
@@ -396,6 +431,10 @@ mod tests {
             l.power,
             l.grid,
             l.health,
+            l.schedule,
+            l.schedule_state,
+            l.schedule_detail,
+            l.schedule_button,
             l.controls,
             l.limit_label,
             l.limit_note,
@@ -423,10 +462,10 @@ mod tests {
     #[test]
     fn window_and_shadow_geometry_at_96_dpi() {
         let l = compute(96);
-        assert_eq!((l.window.w, l.window.h), (412, 540));
-        assert_eq!((l.card.w, l.card.h), (406, 534));
-        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 534 });
-        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 528 });
+        assert_eq!((l.window.w, l.window.h), (412, 584));
+        assert_eq!((l.card.w, l.card.h), (406, 578));
+        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 578 });
+        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 572 });
         assert_eq!(l.shadow.right(), l.window.w);
         assert_eq!(l.shadow.bottom(), l.window.h);
         assert_eq!(l.margin, 8);
@@ -454,7 +493,7 @@ mod tests {
     fn layout_rows_do_not_overlap() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
-            let sections = [l.header, l.hero, l.grid, l.health, l.controls, l.info];
+            let sections = [l.header, l.hero, l.grid, l.health, l.schedule, l.controls, l.info];
             for (i, a) in sections.iter().enumerate() {
                 for b in &sections[i + 1..] {
                     assert!(!a.overlaps(b), "sections overlap at {dpi} dpi");
@@ -510,6 +549,22 @@ mod tests {
                 assert!(label.bottom() <= value.y);
                 assert!(value.bottom() <= cell.bottom());
             }
+        }
+    }
+
+    #[test]
+    fn schedule_row_attaches_to_health_and_holds_the_button() {
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            assert_eq!(l.schedule.x, l.health.x);
+            assert_eq!(l.schedule.w, l.health.w);
+            assert_eq!(l.schedule.y, l.health.bottom());
+            assert!(l.schedule_state.right() <= l.schedule_button.x);
+            assert!(l.schedule_detail.right() <= l.schedule_button.x);
+            assert!(l.schedule_state.bottom() <= l.schedule_detail.y);
+            assert!(l.schedule_detail.bottom() <= l.schedule.bottom());
+            assert_eq!(l.schedule_button.right(), l.schedule.right());
+            assert_eq!(l.schedule_button.bottom(), l.schedule.bottom());
         }
     }
 

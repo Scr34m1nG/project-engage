@@ -15,7 +15,7 @@ mod sampler;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
 use flyout::model;
-use flyout::FlyoutWindow;
+use flyout::{schedule_dialog_hwnd, FlyoutWindow};
 use platform::spawn::hidden_command;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -298,6 +298,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 if belongs && IsDialogMessageW(flyout, &msg).as_bool() {
+                    continue;
+                }
+            }
+            if let Some(dialog) = schedule_dialog_hwnd() {
+                let belongs = msg.hwnd.0 == dialog.0 || IsChild(dialog, msg.hwnd).as_bool();
+                if belongs && msg.message == WM_KEYDOWN && msg.wParam.0 as u16 == VK_RETURN.0 {
+                    SendMessageW(msg.hwnd, BM_CLICK, WPARAM(0), LPARAM(0));
+                    continue;
+                }
+                if belongs && IsDialogMessageW(dialog, &msg).as_bool() {
                     continue;
                 }
             }

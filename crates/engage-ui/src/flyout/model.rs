@@ -2,7 +2,7 @@
 //! fields and control states out. No Win32 calls, so every copy, field, and
 //! gating rule is testable.
 
-use engage_ipc::{BatteryHealth, BatteryTelemetry, IpcResponse};
+use engage_ipc::{BatteryHealth, BatteryTelemetry, IpcResponse, ScheduleConfig, ScheduleStatus};
 
 pub const VARIABLE_CAPABILITY: &str = "NativeVariableLimit";
 pub const FIXED_CAPABILITY: &str = "FixedToggleWithHysteresis";
@@ -102,6 +102,108 @@ pub fn health_view(health: Option<&BatteryHealth>) -> HealthView {
     }
 }
 
+pub const SCHEDULE_UNAVAILABLE: &str = "SCHEDULE UNAVAILABLE";
+pub const ALL_DAYS_MASK: u8 = 0x7F;
+pub const SCHEDULE_LIMITS: [u8; 4] = [70, 80, 90, 100];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleView {
+    /// `SCHEDULE OFF` / `SCHEDULE ON` / `SCHEDULE ACTIVE` / `SCHEDULE UNAVAILABLE`.
+    pub state_text: String,
+    /// `TARGET 80% · NEXT 07:00` or the honest fallback.
+    pub detail_text: String,
+    pub available: bool,
+}
+
+/// Minutes after local midnight for a unix timestamp and UTC offset.
+pub fn unix_to_minutes(unix: u64, offset_seconds: i32) -> u16 {
+    let local = (unix as i64 + offset_seconds as i64).rem_euclid(86_400);
+    ((local / 3_600) * 60 + (local % 3_600) / 60) as u16
+}
+
+/// `HH:MM` local clock from a unix timestamp.
+pub fn format_clock(unix: u64, offset_seconds: i32) -> String {
+    let minutes = unix_to_minutes(unix, offset_seconds);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// The status exposes only the target and the next event, not the window's
+/// start/end/restore; the row shows exactly those two values, never fabricated
+/// times.
+pub fn schedule_view(schedule: Option<&ScheduleStatus>, offset_seconds: i32) -> ScheduleView {
+    let Some(status) = schedule else {
+        return ScheduleView {
+            state_text: SCHEDULE_UNAVAILABLE.to_string(),
+            detail_text: "SERVICE HAS NO SCHEDULE DATA".to_string(),
+            available: false,
+        };
+    };
+    if !status.enabled {
+        return ScheduleView {
+            state_text: "SCHEDULE OFF".to_string(),
+            detail_text: "NO AUTO WINDOW".to_string(),
+            available: true,
+        };
+    }
+    let state_text = if status.active {
+        "SCHEDULE ACTIVE"
+    } else {
+        "SCHEDULE ON"
+    };
+    let mut detail_text = format!("TARGET {}%", status.target_limit);
+    if status.next_event_unix != 0 {
+        detail_text.push_str(&format!(
+            " · NEXT {}",
+            format_clock(status.next_event_unix, offset_seconds)
+        ));
+    }
+    ScheduleView {
+        state_text: state_text.to_string(),
+        detail_text,
+        available: true,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleDraft {
+    pub enabled: bool,
+    pub start_minutes: u16,
+    pub end_minutes: u16,
+    pub target_limit: u8,
+    pub restore_limit: u8,
+    pub days_mask: u8,
+}
+
+pub fn validate_schedule_draft(draft: &ScheduleDraft) -> Result<ScheduleConfig, String> {
+    if draft.start_minutes > 1439 || draft.end_minutes > 1439 {
+        return Err("INVALID TIME".to_string());
+    }
+    if !SCHEDULE_LIMITS.contains(&draft.target_limit)
+        || !SCHEDULE_LIMITS.contains(&draft.restore_limit)
+    {
+        return Err("INVALID LIMIT".to_string());
+    }
+    if draft.days_mask == 0 || draft.days_mask & !ALL_DAYS_MASK != 0 {
+        return Err("SELECT AT LEAST ONE DAY".to_string());
+    }
+    Ok(ScheduleConfig {
+        enabled: draft.enabled,
+        start_minutes: draft.start_minutes,
+        end_minutes: draft.end_minutes,
+        target_limit: draft.target_limit,
+        restore_limit: draft.restore_limit,
+        days_mask: draft.days_mask,
+    })
+}
+
+/// Bit 0 = Monday ... bit 6 = Sunday.
+pub fn days_mask_from_checks(checks: [bool; 7]) -> u8 {
+    checks
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, on)| if *on { mask | (1 << i) } else { mask })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewModel {
     pub percent_text: String,
@@ -116,6 +218,7 @@ pub struct ViewModel {
     pub version_text: String,
     pub rows: [DataRow; 4],
     pub health: HealthView,
+    pub schedule: ScheduleView,
     pub limit_kind: LimitKind,
     /// Static copy shown in the limit control row (fixed / unsupported).
     pub limit_note: String,
@@ -139,6 +242,7 @@ pub struct Input<'a> {
     pub telemetry_enabled: bool,
     pub diagnostics_pending: bool,
     pub diagnostics_notice: Option<&'a str>,
+    pub local_offset_seconds: i32,
     pub now_unix: u64,
 }
 
@@ -153,6 +257,7 @@ impl Default for Input<'_> {
             telemetry_enabled: false,
             diagnostics_pending: false,
             diagnostics_notice: None,
+            local_offset_seconds: 0,
             now_unix: 0,
         }
     }
@@ -315,6 +420,7 @@ pub fn build(input: &Input) -> ViewModel {
         version_text: version_text(""),
         rows: placeholder_rows(),
         health: health_view(None),
+        schedule: schedule_view(None, 0),
         limit_kind: LimitKind::Hidden,
         limit_note: String::new(),
         limit_enabled: false,
@@ -335,6 +441,7 @@ pub fn build(input: &Input) -> ViewModel {
     vm.version_text = version_text(&status.service_version);
     vm.one_shot_checked = status.one_shot_active;
     vm.health = health_view(status.health.as_ref());
+    vm.schedule = schedule_view(status.schedule.as_ref(), input.local_offset_seconds);
 
     if !status.success {
         vm.chip_text = "OFFLINE".to_string();
@@ -771,6 +878,132 @@ mod tests {
             ..Input::default()
         });
         assert_eq!(vm.info_text, "SAVING DIAGNOSTICS...");
+    }
+
+    fn schedule_status(enabled: bool, active: bool, next_event_unix: u64) -> ScheduleStatus {
+        ScheduleStatus {
+            enabled,
+            active,
+            target_limit: 80,
+            next_event_unix,
+        }
+    }
+
+    #[test]
+    fn schedule_off_when_disabled() {
+        let status = schedule_status(false, false, 0);
+        let view = schedule_view(Some(&status), 0);
+        assert_eq!(view.state_text, "SCHEDULE OFF");
+        assert_eq!(view.detail_text, "NO AUTO WINDOW");
+        assert!(view.available);
+    }
+
+    #[test]
+    fn schedule_on_shows_target_and_next_local_time() {
+        let status = schedule_status(true, false, 1_000_000);
+        let view = schedule_view(Some(&status), 0);
+        assert_eq!(view.state_text, "SCHEDULE ON");
+        assert_eq!(view.detail_text, "TARGET 80% · NEXT 13:46");
+    }
+
+    #[test]
+    fn schedule_active_shows_next_event() {
+        let status = schedule_status(true, true, 1_000_000);
+        let view = schedule_view(Some(&status), 0);
+        assert_eq!(view.state_text, "SCHEDULE ACTIVE");
+        assert_eq!(view.detail_text, "TARGET 80% · NEXT 13:46");
+    }
+
+    #[test]
+    fn schedule_unavailable_when_missing() {
+        let view = schedule_view(None, 0);
+        assert_eq!(view.state_text, "SCHEDULE UNAVAILABLE");
+        assert!(!view.available);
+    }
+
+    #[test]
+    fn next_event_uses_local_offset() {
+        assert_eq!(format_clock(1_000_000, 0), "13:46");
+        assert_eq!(format_clock(1_000_000, 3_600), "14:46");
+        assert_eq!(format_clock(1_000_000, -7_200), "11:46");
+        assert_eq!(unix_to_minutes(1_000_000, 3_600), 886);
+    }
+
+    #[test]
+    fn validate_accepts_overnight_window() {
+        let draft = ScheduleDraft {
+            enabled: true,
+            start_minutes: 1320,
+            end_minutes: 420,
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        };
+        let config = validate_schedule_draft(&draft).expect("valid draft");
+        assert!(config.enabled);
+        assert_eq!(config.start_minutes, 1320);
+        assert_eq!(config.end_minutes, 420);
+        assert_eq!(config.target_limit, 80);
+        assert_eq!(config.restore_limit, 100);
+        assert_eq!(config.days_mask, 0x7F);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_times() {
+        let draft = ScheduleDraft {
+            enabled: true,
+            start_minutes: 1440,
+            end_minutes: 420,
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        };
+        assert_eq!(
+            validate_schedule_draft(&draft),
+            Err("INVALID TIME".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_limit() {
+        let draft = ScheduleDraft {
+            enabled: true,
+            start_minutes: 1320,
+            end_minutes: 420,
+            target_limit: 85,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        };
+        assert_eq!(
+            validate_schedule_draft(&draft),
+            Err("INVALID LIMIT".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_rejects_no_days() {
+        let draft = ScheduleDraft {
+            enabled: true,
+            start_minutes: 1320,
+            end_minutes: 420,
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0,
+        };
+        assert_eq!(
+            validate_schedule_draft(&draft),
+            Err("SELECT AT LEAST ONE DAY".to_string())
+        );
+    }
+
+    #[test]
+    fn days_mask_tracks_day_checks() {
+        assert_eq!(days_mask_from_checks([true; 7]), 0x7F);
+        assert_eq!(
+            days_mask_from_checks([true, false, false, false, false, false, false]),
+            0x01
+        );
+        assert_eq!(days_mask_from_checks([false; 7]), 0);
     }
 
     #[test]
