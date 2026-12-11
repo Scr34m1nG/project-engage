@@ -9,7 +9,7 @@ use super::{
     palette, set_font, set_text, set_visible, HIGH_CONTRAST,
 };
 use crate::sampler;
-use engage_ipc::{ScheduleConfig, ScheduleStatus};
+use engage_ipc::ScheduleStatus;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
@@ -481,35 +481,20 @@ unsafe fn combo(parent: HWND, instance: HINSTANCE, id: usize, rect: &Rect, dpi: 
 }
 
 unsafe fn fill_initial_values(controls: &Controls, status: Option<ScheduleStatus>) {
-    let config = ScheduleConfig::default();
-    let offset = super::local_offset_seconds();
-    let mut start_minutes = config.start_minutes;
-    let mut end_minutes = config.end_minutes;
-    let mut enabled = config.enabled;
-    let mut target = config.target_limit;
+    let draft = super::model::initial_schedule_draft(status.as_ref());
 
-    if let Some(status) = status {
-        enabled = status.enabled;
-        target = status.target_limit;
-        if status.next_event_unix != 0 {
-            let next = super::model::unix_to_minutes(status.next_event_unix, offset);
-            if status.active {
-                end_minutes = next;
-            } else {
-                start_minutes = next;
-            }
-        }
-    }
+    set_checked(controls.enable, draft.enabled);
+    set_picker(controls.start, draft.start_minutes);
+    set_picker(controls.end, draft.end_minutes);
+    select_limit(controls.target, draft.target_limit);
+    select_limit(controls.restore, draft.restore_limit);
 
-    set_checked(controls.enable, enabled);
-    set_picker(controls.start, start_minutes);
-    set_picker(controls.end, end_minutes);
-    select_limit(controls.target, target);
-    select_limit(controls.restore, config.restore_limit);
-    set_checked(controls.every_day, true);
-    for day in controls.days {
-        set_checked(day, true);
-        let _ = EnableWindow(day, false);
+    let every_day = draft.days_mask == super::model::ALL_DAYS_MASK;
+    set_checked(controls.every_day, every_day);
+    let checks = super::model::day_checks_from_mask(draft.days_mask);
+    for (i, day) in controls.days.iter().enumerate() {
+        set_checked(*day, checks[i]);
+        let _ = EnableWindow(*day, !every_day);
     }
 }
 

@@ -174,6 +174,28 @@ pub struct ScheduleDraft {
     pub days_mask: u8,
 }
 
+impl ScheduleDraft {
+    pub fn from_config(config: ScheduleConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            start_minutes: config.start_minutes,
+            end_minutes: config.end_minutes,
+            target_limit: config.target_limit,
+            restore_limit: config.restore_limit,
+            days_mask: config.days_mask,
+        }
+    }
+}
+
+/// Initial dialog draft: the saved config when the service reports one, the
+/// disabled `ScheduleConfig::default()` otherwise (old service).
+pub fn initial_schedule_draft(schedule: Option<&ScheduleStatus>) -> ScheduleDraft {
+    match schedule {
+        Some(status) => ScheduleDraft::from_config(status.config),
+        None => ScheduleDraft::from_config(ScheduleConfig::default()),
+    }
+}
+
 pub fn validate_schedule_draft(draft: &ScheduleDraft) -> Result<ScheduleConfig, String> {
     if draft.start_minutes > 1439 || draft.end_minutes > 1439 {
         return Err("INVALID TIME".to_string());
@@ -202,6 +224,11 @@ pub fn days_mask_from_checks(checks: [bool; 7]) -> u8 {
         .iter()
         .enumerate()
         .fold(0, |mask, (i, on)| if *on { mask | (1 << i) } else { mask })
+}
+
+/// Bit 0 = Monday ... bit 6 = Sunday.
+pub fn day_checks_from_mask(mask: u8) -> [bool; 7] {
+    [0, 1, 2, 3, 4, 5, 6].map(|i| mask & (1 << i) != 0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1005,6 +1032,108 @@ mod tests {
             0x01
         );
         assert_eq!(days_mask_from_checks([false; 7]), 0);
+    }
+
+    #[test]
+    fn draft_prefills_exact_saved_window() {
+        let config = ScheduleConfig {
+            enabled: true,
+            start_minutes: 1350, // 22:30
+            end_minutes: 375,    // 06:15
+            target_limit: 90,
+            restore_limit: 70,
+            days_mask: 0x09, // Monday + Thursday
+        };
+        let draft = ScheduleDraft::from_config(config);
+        assert!(draft.enabled);
+        assert_eq!(draft.start_minutes, 1350);
+        assert_eq!(draft.end_minutes, 375);
+        assert_eq!(draft.target_limit, 90);
+        assert_eq!(draft.restore_limit, 70);
+        assert_eq!(draft.days_mask, 0x09);
+        assert_eq!(
+            day_checks_from_mask(draft.days_mask),
+            [true, false, false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn draft_prefills_every_day() {
+        let config = ScheduleConfig {
+            enabled: true,
+            start_minutes: 1320,
+            end_minutes: 420,
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: ALL_DAYS_MASK,
+        };
+        let draft = ScheduleDraft::from_config(config);
+        assert_eq!(draft.days_mask, ALL_DAYS_MASK);
+        assert!(day_checks_from_mask(draft.days_mask).iter().all(|on| *on));
+    }
+
+    #[test]
+    fn draft_prefills_disabled_fields() {
+        let config = ScheduleConfig {
+            enabled: false,
+            start_minutes: 1350,
+            end_minutes: 375,
+            target_limit: 90,
+            restore_limit: 70,
+            days_mask: 0x09,
+        };
+        let draft = ScheduleDraft::from_config(config);
+        assert!(!draft.enabled);
+        assert_eq!(draft.start_minutes, 1350);
+        assert_eq!(draft.end_minutes, 375);
+        assert_eq!(draft.target_limit, 90);
+        assert_eq!(draft.restore_limit, 70);
+        assert_eq!(draft.days_mask, 0x09);
+    }
+
+    #[test]
+    fn draft_config_roundtrip() {
+        let draft = ScheduleDraft {
+            enabled: true,
+            start_minutes: 1350,
+            end_minutes: 375,
+            target_limit: 90,
+            restore_limit: 70,
+            days_mask: 0x09,
+        };
+        let config = validate_schedule_draft(&draft).expect("valid draft");
+        assert_eq!(ScheduleDraft::from_config(config), draft);
+    }
+
+    #[test]
+    fn initial_draft_uses_status_config() {
+        let mut status = schedule_status(true, false, 0);
+        status.config = ScheduleConfig {
+            enabled: true,
+            start_minutes: 1110, // 18:30
+            end_minutes: 390,    // 06:30
+            target_limit: 80,
+            restore_limit: 90,
+            days_mask: 0x41, // Monday + Sunday
+        };
+        let draft = initial_schedule_draft(Some(&status));
+        assert!(draft.enabled);
+        assert_eq!(draft.start_minutes, 1110);
+        assert_eq!(draft.end_minutes, 390);
+        assert_eq!(draft.target_limit, 80);
+        assert_eq!(draft.restore_limit, 90);
+        assert_eq!(draft.days_mask, 0x41);
+    }
+
+    #[test]
+    fn initial_draft_defaults_when_schedule_missing() {
+        let draft = initial_schedule_draft(None);
+        assert!(!draft.enabled);
+        assert_eq!(draft.start_minutes, 1320);
+        assert_eq!(draft.end_minutes, 420);
+        assert_eq!(draft.target_limit, 80);
+        assert_eq!(draft.restore_limit, 100);
+        assert_eq!(draft.days_mask, ALL_DAYS_MASK);
     }
 
     #[test]
