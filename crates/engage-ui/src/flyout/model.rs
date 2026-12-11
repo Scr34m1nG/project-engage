@@ -231,11 +231,23 @@ fn hero_state(capability: LimitCapability, effective: u8, status: &IpcResponse) 
     if status.one_shot_active {
         return "ONE-SHOT TO 100%".to_string();
     }
-    match capability {
-        LimitCapability::Unsupported => "PROTECTION UNAVAILABLE".to_string(),
-        _ if status.is_charging => format!("CHARGING TO {effective}%"),
-        _ if status.is_plugged_in => format!("PROTECTED AT {effective}%"),
-        _ => format!("ON BATTERY / LIMIT {effective}%"),
+    if capability == LimitCapability::Unsupported {
+        return "PROTECTION UNAVAILABLE".to_string();
+    }
+    let above_limit = status.is_plugged_in && status.battery_percent > effective;
+    if above_limit {
+        return if status.is_charging {
+            format!("CHARGING ABOVE LIMIT: {effective}%")
+        } else {
+            format!("HOLDING ABOVE LIMIT: {effective}%")
+        };
+    }
+    if status.is_charging {
+        format!("CHARGING TO {effective}%")
+    } else if status.is_plugged_in {
+        format!("PROTECTED AT {effective}%")
+    } else {
+        format!("ON BATTERY / LIMIT {effective}%")
     }
 }
 
@@ -306,6 +318,12 @@ pub fn build(input: &Input) -> ViewModel {
 
     let (tone, chip) = if status.one_shot_active {
         (ChipTone::OneShot, "ONE-SHOT")
+    } else if status.is_plugged_in && status.battery_percent > effective {
+        if status.is_charging {
+            (ChipTone::OneShot, "ABOVE LIMIT")
+        } else {
+            (ChipTone::Protected, "HOLDING")
+        }
     } else if status.is_charging {
         (ChipTone::Charging, "CHARGING")
     } else if status.is_plugged_in {
@@ -455,6 +473,68 @@ mod tests {
         assert_eq!(vm.power_text, "AC CONNECTED / CHARGING");
         assert_eq!(vm.rows[0].right.value, "YES");
         assert_eq!(vm.percent_text, "42%");
+    }
+
+    #[test]
+    fn holding_above_limit_on_fixed_hardware() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.battery_percent = 81;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "HOLDING");
+        assert_eq!(vm.chip_tone, ChipTone::Protected);
+        assert_eq!(vm.state_text, "HOLDING ABOVE LIMIT: 80%");
+        assert!(vm.state_text.contains("80"));
+        assert_eq!(vm.percent_text, "81%");
+        assert_eq!(vm.rows[2].left.value, "80% (HARDWARE CAP)");
+    }
+
+    #[test]
+    fn holding_above_limit_on_native_variable() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.battery_percent = 91;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "HOLDING");
+        assert_eq!(vm.chip_tone, ChipTone::Protected);
+        assert_eq!(vm.state_text, "HOLDING ABOVE LIMIT: 80%");
+        assert_eq!(vm.percent_text, "91%");
+    }
+
+    #[test]
+    fn at_limit_is_protected_not_holding() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.battery_percent = 80;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "PROTECTED");
+        assert_eq!(vm.chip_tone, ChipTone::Protected);
+        assert_eq!(vm.state_text, "PROTECTED AT 80%");
+    }
+
+    #[test]
+    fn charging_above_limit_shows_above_limit() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.battery_percent = 81;
+        s.is_charging = true;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "ABOVE LIMIT");
+        assert_eq!(vm.chip_tone, ChipTone::OneShot);
+        assert_eq!(vm.state_text, "CHARGING ABOVE LIMIT: 80%");
+    }
+
+    #[test]
+    fn one_shot_wins_over_above_limit() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.one_shot_active = true;
+        s.active_limit = 100;
+        s.battery_percent = 81;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "ONE-SHOT");
+        assert_eq!(vm.chip_tone, ChipTone::OneShot);
+        assert_eq!(vm.state_text, "ONE-SHOT TO 100%");
     }
 
     #[test]
