@@ -163,7 +163,7 @@ impl Controls {
             parent,
             instance,
             w!("BUTTON"),
-            w!("Repair"),
+            w!("Repair service"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
             ID_REPAIR,
             &layout.repair,
@@ -567,7 +567,7 @@ unsafe extern "system" fn flyout_wnd_proc(
             let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
             match id {
                 IDCANCEL => FlyoutWindow::close(),
-                ID_REPAIR => crate::launch_repair_elevated(),
+                ID_REPAIR => crate::request_service_repair(),
                 ID_AUTOSTART => {
                     if let Err(e) = set_autostart_enabled(!is_autostart_enabled()) {
                         sampler::note_error(format!("Autostart failed: {e}"));

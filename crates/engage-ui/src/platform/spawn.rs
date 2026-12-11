@@ -12,7 +12,8 @@ use std::process::Command;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Builds a Command that starts `program` without a console window.
-/// Only the elevated repair path uses it.
+/// The headless `--repair` service install and the hidden repair-task
+/// trigger (`schtasks /run`) use it.
 pub fn hidden_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.creation_flags(CREATE_NO_WINDOW);

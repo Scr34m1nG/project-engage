@@ -18,7 +18,7 @@ use flyout::model;
 use flyout::FlyoutWindow;
 use platform::spawn::hidden_command;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -28,8 +28,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,9 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsChild, IsDialogMessageW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, BM_CLICK, HICON, HMENU, IDI_APPLICATION,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 100;
@@ -83,10 +83,12 @@ fn chrono_lite() -> u64 {
         .unwrap_or(0)
 }
 
-/// Elevated repair path (tray menu / flyout "Repair"). Runs with admin rights,
-/// installs or repairs the Windows Service through the service binary (SCM API,
-/// idempotent), and exits. No tray window, no mutex, no console: the service
-/// child is spawned with CREATE_NO_WINDOW.
+/// Headless repair mode. The installer pre-creates the highest-privilege
+/// interactive task `ProjectEngageServiceRepair` that runs this exe with
+/// `--repair`; the UI only triggers that task with a hidden `schtasks /run`
+/// and never elevates itself. This mode has no tray window, no mutex, no
+/// console; it installs/repairs the service through the service binary
+/// (SCM API, idempotent) and exits.
 fn run_repair() -> Result<(), String> {
     log_debug("repair mode: elevated --repair started");
 
@@ -122,26 +124,44 @@ fn run_repair() -> Result<(), String> {
     Ok(())
 }
 
-/// One elevated ShellExecuteW(runas) of this same exe with --repair, hidden.
-/// Only the explicit Repair action uses it; normal startup never elevates.
-pub(crate) fn launch_repair_elevated() {
-    unsafe {
-        if let Ok(current_exe) = env::current_exe() {
-            let exe_wide: Vec<u16> = current_exe
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            let args_wide: Vec<u16> = "--repair".encode_utf16().chain(Some(0)).collect();
-            let res = ShellExecuteW(
-                HWND(std::ptr::null_mut()),
-                w!("runas"),
-                PCWSTR(exe_wide.as_ptr()),
-                PCWSTR(args_wide.as_ptr()),
-                PCWSTR::null(),
-                SW_HIDE,
-            );
-            log_debug(&format!("repair ShellExecuteW(runas --repair) returned: {res:?}"));
+/// The narrow highest-privilege scheduled task the installer pre-creates so
+/// Repair never elevates from the UI: fixed action, interactive token only,
+/// no arbitrary arguments.
+pub(crate) const REPAIR_TASK_NAME: &str = "ProjectEngageServiceRepair";
+
+/// Arguments for the hidden `schtasks /run` that triggers the repair task.
+pub(crate) fn repair_task_run_args() -> Vec<&'static str> {
+    vec!["/run", "/tn", REPAIR_TASK_NAME]
+}
+
+/// Recorded when the repair task cannot be triggered (missing or failed).
+pub(crate) const REPAIR_TASK_MISSING_MESSAGE: &str =
+    "Repair task missing; reinstall Project Engage.";
+
+/// Triggers the pre-created repair task through a hidden `schtasks /run`:
+/// no UAC, no console window, no elevation in this process. The elevated task
+/// runs this same exe headless with `--repair`; the sampler then polls the
+/// service status at 1 Hz until it is back. There is no elevated fallback.
+pub(crate) fn request_service_repair() {
+    log_debug("repair: triggering scheduled task via hidden schtasks /run");
+    let result = hidden_command(Path::new("schtasks"))
+        .args(repair_task_run_args())
+        .output();
+    match result {
+        Ok(output) if output.status.success() => {
+            log_debug("repair: schtasks /run accepted; sampler polls until the service is back");
+        }
+        Ok(output) => {
+            log_debug(&format!(
+                "repair: schtasks /run failed (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+            sampler::note_error(REPAIR_TASK_MISSING_MESSAGE.to_string());
+        }
+        Err(e) => {
+            log_debug(&format!("repair: failed to spawn schtasks: {e}"));
+            sampler::note_error(REPAIR_TASK_MISSING_MESSAGE.to_string());
         }
     }
 }
@@ -180,7 +200,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     log_debug(&format!("ProjectEngage started with args: {:?}", args));
 
-    // --repair: elevated helper mode. No tray window, no single-instance mutex.
+    // --repair: headless helper mode run by the pre-created repair task.
+    // No tray window, no single-instance mutex.
     if args.iter().any(|arg| arg == "--repair") {
         if let Err(e) = run_repair() {
             log_debug(&format!("repair failed: {e}"));
@@ -452,7 +473,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         None => {
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
             add_menu_separator(menu);
-            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"), false);
+            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service"), false);
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
         }
@@ -471,7 +492,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             );
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
-            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service (admin)"), false);
+            add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service"), false);
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
         }
@@ -567,7 +588,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     sampler::set_telemetry_enabled(!sampler::telemetry_enabled());
                 }
                 ID_TRAY_OPEN_PANEL => FlyoutWindow::show(),
-                ID_TRAY_REPAIR_SERVICE => launch_repair_elevated(),
+                ID_TRAY_REPAIR_SERVICE => request_service_repair(),
                 ID_TRAY_EXIT_UI => {
                     remove_tray_icon(hwnd);
                     PostQuitMessage(0);
@@ -593,5 +614,24 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_trigger_runs_the_precreated_task() {
+        assert_eq!(REPAIR_TASK_NAME, "ProjectEngageServiceRepair");
+        assert_eq!(repair_task_run_args(), vec!["/run", "/tn", REPAIR_TASK_NAME]);
+    }
+
+    #[test]
+    fn repair_missing_message_tells_the_user_to_reinstall() {
+        assert_eq!(
+            REPAIR_TASK_MISSING_MESSAGE,
+            "Repair task missing; reinstall Project Engage."
+        );
     }
 }
