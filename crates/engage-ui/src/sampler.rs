@@ -6,23 +6,28 @@
 //! `WM_APP_ACTION_DONE`.
 
 use crate::ipc_client::send_ipc_request_once;
-use engage_ipc::{BatteryTelemetry, IpcRequest, IpcResponse};
+use engage_ipc::{BatteryTelemetry, DiagnosticsSnapshot, IpcRequest, IpcResponse};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_STATUS: u32 = WM_APP + 1;
 pub const WM_APP_ACTION_DONE: u32 = WM_APP + 2;
+pub const WM_APP_DIAGNOSTICS: u32 = WM_APP + 3;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 enum Command {
     Refresh,
     Action(IpcRequest),
+    Diagnostics,
 }
 
 static START: Once = Once::new();
@@ -30,7 +35,9 @@ static SENDER: Mutex<Option<Sender<Command>>> = Mutex::new(None);
 static STATUS: Mutex<Option<IpcResponse>> = Mutex::new(None);
 static TELEMETRY: Mutex<Option<BatteryTelemetry>> = Mutex::new(None);
 static LAST_ACTION_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static DIAGNOSTICS_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTICS_PENDING: AtomicBool = AtomicBool::new(false);
 static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -59,6 +66,28 @@ pub fn set_limit(percent: u8) {
 
 pub fn set_one_shot(enabled: bool) {
     submit(IpcRequest::SetOneShotFull { enabled });
+}
+
+/// Requests a diagnostics snapshot and writes it to Documents. Runs on the
+/// sampler thread: the UI never blocks on the pipe or the file.
+pub fn save_diagnostics() {
+    if DIAGNOSTICS_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set_diagnostics_notice(None);
+    if !send(Command::Diagnostics) {
+        DIAGNOSTICS_PENDING.store(false, Ordering::SeqCst);
+        set_diagnostics_notice(Some("DIAGNOSTICS FAILED: worker unavailable".to_string()));
+    }
+    post(WM_APP_STATUS);
+}
+
+pub fn diagnostics_pending() -> bool {
+    DIAGNOSTICS_PENDING.load(Ordering::SeqCst)
+}
+
+pub fn diagnostics_notice() -> Option<String> {
+    DIAGNOSTICS_NOTICE.lock().ok().and_then(|slot| slot.clone())
 }
 
 pub fn note_error(message: String) {
@@ -127,6 +156,12 @@ fn worker(rx: Receiver<Command>) {
                 PENDING.store(false, Ordering::SeqCst);
                 post(WM_APP_ACTION_DONE);
             }
+            Ok(Command::Diagnostics) => {
+                let notice = run_diagnostics();
+                set_diagnostics_notice(Some(notice));
+                DIAGNOSTICS_PENDING.store(false, Ordering::SeqCst);
+                post(WM_APP_DIAGNOSTICS);
+            }
             Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => sample(),
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -173,6 +208,90 @@ pub fn merge_action_result(
     }
 }
 
+fn run_diagnostics() -> String {
+    match send_ipc_request_once(&IpcRequest::GetDiagnostics) {
+        Ok(response) => match response.diagnostics {
+            Some(snapshot) => write_diagnostics(&snapshot),
+            None => format!(
+                "DIAGNOSTICS FAILED: {}",
+                if response.message.is_empty() {
+                    "service returned no diagnostics".to_string()
+                } else {
+                    response.message
+                }
+            ),
+        },
+        Err(error) => format!("DIAGNOSTICS FAILED: {error}"),
+    }
+}
+
+fn write_diagnostics(snapshot: &DiagnosticsSnapshot) -> String {
+    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return "DIAGNOSTICS FAILED: USERPROFILE is not set".to_string();
+    };
+    let dir = diagnostics_dir(&profile);
+    if let Err(error) = fs::create_dir_all(&dir) {
+        return format!("DIAGNOSTICS FAILED: {error}");
+    }
+    let stamp = local_timestamp();
+    let path = dir.join(diagnostics_file_name(stamp));
+    match fs::write(&path, format_diagnostics(snapshot, &generated_label(stamp))) {
+        Ok(()) => format!("DIAGNOSTICS SAVED: {}", path.display()),
+        Err(error) => format!("DIAGNOSTICS FAILED: {error}"),
+    }
+}
+
+type LocalStamp = (u16, u16, u16, u16, u16, u16);
+
+fn local_timestamp() -> LocalStamp {
+    let stamp = unsafe { GetLocalTime() };
+    (
+        stamp.wYear,
+        stamp.wMonth,
+        stamp.wDay,
+        stamp.wHour,
+        stamp.wMinute,
+        stamp.wSecond,
+    )
+}
+
+fn generated_label((year, month, day, hour, minute, second): LocalStamp) -> String {
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+pub fn diagnostics_file_name((year, month, day, hour, minute, second): LocalStamp) -> String {
+    format!("diagnostics-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.txt")
+}
+
+pub fn diagnostics_dir(user_profile: &Path) -> PathBuf {
+    user_profile.join("Documents").join("ProjectEngage")
+}
+
+pub fn format_diagnostics(snapshot: &DiagnosticsSnapshot, generated: &str) -> String {
+    let mut text = String::new();
+    text.push_str("Project Engage diagnostics\r\n");
+    text.push_str(&format!("Generated: {generated}\r\n"));
+    text.push_str(&format!(
+        "App: {}  Service: {}\r\n",
+        snapshot.app_version, snapshot.service_version
+    ));
+    text.push_str(&format!("OS: {}\r\n", snapshot.os));
+    text.push_str(&format!(
+        "Controller: {} / {} / {}\r\n",
+        snapshot.vendor, snapshot.model, snapshot.capability
+    ));
+    text.push_str(&format!("Config: {}\r\n", snapshot.config_json));
+    text.push_str("Events (last 100):\r\n");
+    for event in &snapshot.events {
+        text.push_str(&format!("  {event}\r\n"));
+    }
+    text.push_str("Service log (last 50):\r\n");
+    for line in &snapshot.service_log {
+        text.push_str(&format!("  {line}\r\n"));
+    }
+    text
+}
+
 fn set_telemetry(telemetry: Option<BatteryTelemetry>) {
     if let Ok(mut slot) = TELEMETRY.lock() {
         *slot = telemetry;
@@ -181,6 +300,12 @@ fn set_telemetry(telemetry: Option<BatteryTelemetry>) {
 
 fn set_action_error(message: Option<String>) {
     if let Ok(mut slot) = LAST_ACTION_ERROR.lock() {
+        *slot = message;
+    }
+}
+
+fn set_diagnostics_notice(message: Option<String>) {
+    if let Ok(mut slot) = DIAGNOSTICS_NOTICE.lock() {
         *slot = message;
     }
 }
@@ -202,8 +327,11 @@ fn post(message: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_action_result;
-    use engage_ipc::IpcResponse;
+    use super::{
+        diagnostics_dir, diagnostics_file_name, format_diagnostics, merge_action_result,
+    };
+    use engage_ipc::{DiagnosticsSnapshot, IpcResponse};
+    use std::path::Path;
 
     fn status(success: bool, active_limit: u8) -> IpcResponse {
         IpcResponse {
@@ -225,6 +353,49 @@ mod tests {
             health: None,
             diagnostics: None,
         }
+    }
+
+    #[test]
+    fn diagnostics_file_name_formats_local_timestamp() {
+        assert_eq!(
+            diagnostics_file_name((2026, 12, 12, 9, 5, 3)),
+            "diagnostics-20261212-090503.txt"
+        );
+    }
+
+    #[test]
+    fn diagnostics_dir_is_documents_project_engage() {
+        assert_eq!(
+            diagnostics_dir(Path::new(r"C:\Users\Alice")),
+            Path::new(r"C:\Users\Alice\Documents\ProjectEngage")
+        );
+    }
+
+    #[test]
+    fn diagnostics_text_contains_every_section() {
+        let snapshot = DiagnosticsSnapshot {
+            app_version: "2.0.0".to_string(),
+            service_version: "2.0.0".to_string(),
+            os: "Microsoft Windows 11 (build 26300)".to_string(),
+            vendor: "Acer".to_string(),
+            model: "Nitro AN515-45".to_string(),
+            capability: "FixedToggleWithHysteresis".to_string(),
+            config_json: r#"{"active_limit":80}"#.to_string(),
+            events: vec!["limit applied 80%".to_string()],
+            service_log: vec!["service started".to_string()],
+        };
+        let text = format_diagnostics(&snapshot, "2026-12-12 09:05:03");
+
+        assert!(text.starts_with("Project Engage diagnostics\r\n"));
+        assert!(text.contains("Generated: 2026-12-12 09:05:03"));
+        assert!(text.contains("App: 2.0.0  Service: 2.0.0"));
+        assert!(text.contains("OS: Microsoft Windows 11 (build 26300)"));
+        assert!(text.contains("Controller: Acer / Nitro AN515-45 / FixedToggleWithHysteresis"));
+        assert!(text.contains(r#"Config: {"active_limit":80}"#));
+        assert!(text.contains("Events (last 100):"));
+        assert!(text.contains("  limit applied 80%"));
+        assert!(text.contains("Service log (last 50):"));
+        assert!(text.contains("  service started"));
     }
 
     #[test]

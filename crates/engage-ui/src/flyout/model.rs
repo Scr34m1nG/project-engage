@@ -2,7 +2,7 @@
 //! fields and control states out. No Win32 calls, so every copy, field, and
 //! gating rule is testable.
 
-use engage_ipc::{BatteryTelemetry, IpcResponse};
+use engage_ipc::{BatteryHealth, BatteryTelemetry, IpcResponse};
 
 pub const VARIABLE_CAPABILITY: &str = "NativeVariableLimit";
 pub const FIXED_CAPABILITY: &str = "FixedToggleWithHysteresis";
@@ -60,6 +60,48 @@ pub struct DataRow {
     pub right: DataField,
 }
 
+pub const HEALTH_NOT_REPORTED: &str = "NOT REPORTED";
+pub const HEALTH_MISSING: &str = "—";
+
+/// Honest health strip values. Missing fields are never fabricated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthView {
+    pub health: String,
+    pub full: String,
+    pub cycles: String,
+    pub design: Option<String>,
+}
+
+fn watt_hours(mwh: u32) -> String {
+    format!("{:.1} Wh", mwh as f64 / 1000.0)
+}
+
+pub fn health_view(health: Option<&BatteryHealth>) -> HealthView {
+    let Some(value) = health else {
+        return HealthView {
+            health: HEALTH_NOT_REPORTED.to_string(),
+            full: HEALTH_MISSING.to_string(),
+            cycles: HEALTH_MISSING.to_string(),
+            design: None,
+        };
+    };
+    HealthView {
+        health: value
+            .health_pct
+            .map(|pct| format!("{}%", pct.min(100)))
+            .unwrap_or_else(|| HEALTH_NOT_REPORTED.to_string()),
+        full: value
+            .full_mwh
+            .map(watt_hours)
+            .unwrap_or_else(|| HEALTH_MISSING.to_string()),
+        cycles: value
+            .cycle_count
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| HEALTH_MISSING.to_string()),
+        design: value.design_mwh.map(watt_hours),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewModel {
     pub percent_text: String,
@@ -73,6 +115,7 @@ pub struct ViewModel {
     pub chip_tone: ChipTone,
     pub version_text: String,
     pub rows: [DataRow; 4],
+    pub health: HealthView,
     pub limit_kind: LimitKind,
     /// Static copy shown in the limit control row (fixed / unsupported).
     pub limit_note: String,
@@ -94,6 +137,8 @@ pub struct Input<'a> {
     pub action_error: Option<&'a str>,
     pub telemetry: Option<BatteryTelemetry>,
     pub telemetry_enabled: bool,
+    pub diagnostics_pending: bool,
+    pub diagnostics_notice: Option<&'a str>,
     pub now_unix: u64,
 }
 
@@ -106,6 +151,8 @@ impl Default for Input<'_> {
             action_error: None,
             telemetry: None,
             telemetry_enabled: false,
+            diagnostics_pending: false,
+            diagnostics_notice: None,
             now_unix: 0,
         }
     }
@@ -157,8 +204,14 @@ fn info_text(input: &Input) -> String {
     if input.pending {
         return "APPLYING...".to_string();
     }
+    if input.diagnostics_pending {
+        return "SAVING DIAGNOSTICS...".to_string();
+    }
     if let Some(error) = input.action_error {
         return error.to_string();
+    }
+    if let Some(notice) = input.diagnostics_notice {
+        return notice.to_string();
     }
     telemetry_line(input.telemetry_enabled, input.telemetry).unwrap_or_default()
 }
@@ -261,6 +314,7 @@ pub fn build(input: &Input) -> ViewModel {
         chip_tone: ChipTone::Unsupported,
         version_text: version_text(""),
         rows: placeholder_rows(),
+        health: health_view(None),
         limit_kind: LimitKind::Hidden,
         limit_note: String::new(),
         limit_enabled: false,
@@ -280,6 +334,7 @@ pub fn build(input: &Input) -> ViewModel {
 
     vm.version_text = version_text(&status.service_version);
     vm.one_shot_checked = status.one_shot_active;
+    vm.health = health_view(status.health.as_ref());
 
     if !status.success {
         vm.chip_text = "OFFLINE".to_string();
@@ -617,6 +672,104 @@ mod tests {
         assert!(vm.autostart_checked);
         assert_eq!(vm.version_text, "v2.0.0");
         assert_eq!(vm.window_title, "Project Engage — SERVICE OFFLINE");
+    }
+
+    #[test]
+    fn health_all_fields() {
+        let health = BatteryHealth {
+            design_mwh: Some(51_200),
+            full_mwh: Some(41_800),
+            cycle_count: Some(412),
+            health_pct: Some(92),
+        };
+        let view = health_view(Some(&health));
+        assert_eq!(view.health, "92%");
+        assert_eq!(view.full, "41.8 Wh");
+        assert_eq!(view.cycles, "412");
+        assert_eq!(view.design.as_deref(), Some("51.2 Wh"));
+    }
+
+    #[test]
+    fn health_partial_full_and_cycles_only() {
+        let health = BatteryHealth {
+            design_mwh: None,
+            full_mwh: Some(41_800),
+            cycle_count: Some(0),
+            health_pct: None,
+        };
+        let view = health_view(Some(&health));
+        assert_eq!(view.health, "NOT REPORTED");
+        assert_eq!(view.full, "41.8 Wh");
+        assert_eq!(view.cycles, "0");
+        assert_eq!(view.design, None);
+    }
+
+    #[test]
+    fn health_all_none_is_not_fabricated() {
+        let health = BatteryHealth {
+            design_mwh: None,
+            full_mwh: None,
+            cycle_count: None,
+            health_pct: None,
+        };
+        let view = health_view(Some(&health));
+        assert_eq!(view.health, "NOT REPORTED");
+        assert_eq!(view.full, "—");
+        assert_eq!(view.cycles, "—");
+        assert_eq!(view.design, None);
+        assert_eq!(health_view(None), view);
+    }
+
+    #[test]
+    fn health_pct_is_clamped() {
+        let mut health = BatteryHealth {
+            design_mwh: None,
+            full_mwh: None,
+            cycle_count: None,
+            health_pct: Some(150),
+        };
+        assert_eq!(health_view(Some(&health)).health, "100%");
+        health.health_pct = Some(0);
+        assert_eq!(health_view(Some(&health)).health, "0%");
+    }
+
+    #[test]
+    fn health_is_surfaced_in_the_view_model() {
+        let mut s = status(FIXED_CAPABILITY);
+        s.health = Some(BatteryHealth {
+            design_mwh: None,
+            full_mwh: Some(41_800),
+            cycle_count: Some(0),
+            health_pct: None,
+        });
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.health.health, "NOT REPORTED");
+        assert_eq!(vm.health.full, "41.8 Wh");
+        assert_eq!(vm.health.cycles, "0");
+        assert_eq!(vm.health.design, None);
+        assert_eq!(vm.rows.len(), 4);
+    }
+
+    #[test]
+    fn diagnostics_notice_shows_in_the_info_line() {
+        let s = status(VARIABLE_CAPABILITY);
+        let vm = build(&Input {
+            status: Some(&s),
+            diagnostics_notice: Some("DIAGNOSTICS SAVED: C:\\Temp\\diagnostics.txt"),
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "DIAGNOSTICS SAVED: C:\\Temp\\diagnostics.txt");
+    }
+
+    #[test]
+    fn diagnostics_pending_shows_saving() {
+        let s = status(VARIABLE_CAPABILITY);
+        let vm = build(&Input {
+            status: Some(&s),
+            diagnostics_pending: true,
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "SAVING DIAGNOSTICS...");
     }
 
     #[test]

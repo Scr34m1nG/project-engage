@@ -55,6 +55,7 @@ const ID_TRAY_OPEN_PANEL: usize = 2006;
 const ID_TRAY_EXIT_UI: usize = 2007;
 const ID_TRAY_REPAIR_SERVICE: usize = 2008;
 const ID_TRAY_SHOW_LIVE: usize = 2009;
+const ID_TRAY_SAVE_DIAGNOSTICS: usize = 2010;
 
 /// Bounds the second-instance window search to 400 ms, under the 500 ms budget.
 const SECOND_INSTANCE_ATTEMPTS: u32 = 10;
@@ -520,6 +521,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 w!("Show live current"),
                 sampler::telemetry_enabled(),
             );
+            add_menu_item(menu, ID_TRAY_SAVE_DIAGNOSTICS, w!("Save diagnostics"), false);
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
             add_menu_separator(menu);
@@ -587,6 +589,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 ID_TRAY_SHOW_LIVE => {
                     sampler::set_telemetry_enabled(!sampler::telemetry_enabled());
                 }
+                ID_TRAY_SAVE_DIAGNOSTICS => sampler::save_diagnostics(),
                 ID_TRAY_OPEN_PANEL => FlyoutWindow::show(),
                 ID_TRAY_REPAIR_SERVICE => request_service_repair(),
                 ID_TRAY_EXIT_UI => {
@@ -604,6 +607,10 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         msg if msg == sampler::WM_APP_STATUS => {
+            update_tray_tooltip(hwnd);
+            LRESULT(0)
+        }
+        msg if msg == sampler::WM_APP_DIAGNOSTICS => {
             update_tray_tooltip(hwnd);
             LRESULT(0)
         }

@@ -7,7 +7,7 @@
 //! Window = 3 px card border + 400x500 content + 6 px hard shadow = 412x512.
 
 pub const CONTENT_WIDTH: i32 = 400;
-pub const CONTENT_HEIGHT: i32 = 500;
+pub const CONTENT_HEIGHT: i32 = 528;
 pub const BORDER: i32 = 3;
 pub const SHADOW: i32 = 6;
 pub const WINDOW_WIDTH: i32 = CONTENT_WIDTH + BORDER * 2 + SHADOW;
@@ -19,6 +19,7 @@ const GAP: i32 = 12;
 const HEADER_HEIGHT: i32 = 44;
 const HERO_HEIGHT: i32 = 92;
 const GRID_ROW_HEIGHT: i32 = 36;
+const HEALTH_HEIGHT: i32 = 28;
 const CONTROL_ROW_HEIGHT: i32 = 44;
 const INFO_HEIGHT: i32 = 20;
 const INSET: i32 = 4;
@@ -75,6 +76,11 @@ pub struct Layout {
     pub grid_labels: [[Rect; 2]; 4],
     pub grid_values: [[Rect; 2]; 4],
     pub grid_rule: Rect,
+    /// Health strip attached directly under the data grid.
+    pub health: Rect,
+    pub health_cells: [Rect; 4],
+    pub health_labels: [Rect; 4],
+    pub health_values: [Rect; 4],
     #[cfg_attr(not(test), allow(dead_code))]
     pub controls: Rect,
     pub controls_rule: Rect,
@@ -229,9 +235,49 @@ pub fn compute(dpi: u32) -> Layout {
         h: s(3),
     };
 
+    let health = Rect {
+        x: grid.x,
+        y: grid.bottom(),
+        w: grid.w,
+        h: s(HEALTH_HEIGHT),
+    };
+    // HEALTH gets the widest cell so `NOT REPORTED` is never ellipsized.
+    let mut health_cells = [Rect::default(); 4];
+    let mut cell_x = health.x;
+    for (i, width) in [124, 100, 76, 100].iter().enumerate() {
+        let cell_w = if i == 3 {
+            health.right() - cell_x
+        } else {
+            s(*width)
+        };
+        health_cells[i] = Rect {
+            x: cell_x,
+            y: health.y,
+            w: cell_w,
+            h: health.h,
+        };
+        cell_x += cell_w;
+    }
+    let mut health_labels = [Rect::default(); 4];
+    let mut health_values = [Rect::default(); 4];
+    for (i, cell) in health_cells.iter().enumerate() {
+        health_labels[i] = Rect {
+            x: cell.x + s(6),
+            y: cell.y + s(3),
+            w: cell.w - s(12),
+            h: s(11),
+        };
+        health_values[i] = Rect {
+            x: cell.x + s(6),
+            y: health_labels[i].bottom(),
+            w: cell.w - s(12),
+            h: s(12),
+        };
+    }
+
     let controls = Rect {
         x: content.x,
-        y: grid.bottom() + s(GAP),
+        y: health.bottom() + s(GAP),
         w: content.w,
         h: s(CONTROL_ROW_HEIGHT * 3),
     };
@@ -315,6 +361,10 @@ pub fn compute(dpi: u32) -> Layout {
         grid_labels,
         grid_values,
         grid_rule,
+        health,
+        health_cells,
+        health_labels,
+        health_values,
         controls,
         controls_rule,
         limit_label,
@@ -345,6 +395,7 @@ mod tests {
             l.state,
             l.power,
             l.grid,
+            l.health,
             l.controls,
             l.limit_label,
             l.limit_note,
@@ -362,6 +413,9 @@ mod tests {
         for row in &l.grid_values {
             rects.extend_from_slice(row);
         }
+        rects.extend_from_slice(&l.health_cells);
+        rects.extend_from_slice(&l.health_labels);
+        rects.extend_from_slice(&l.health_values);
         rects.extend_from_slice(&l.radios);
         rects
     }
@@ -369,10 +423,10 @@ mod tests {
     #[test]
     fn window_and_shadow_geometry_at_96_dpi() {
         let l = compute(96);
-        assert_eq!((l.window.w, l.window.h), (412, 512));
-        assert_eq!((l.card.w, l.card.h), (406, 506));
-        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 506 });
-        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 500 });
+        assert_eq!((l.window.w, l.window.h), (412, 540));
+        assert_eq!((l.card.w, l.card.h), (406, 534));
+        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 534 });
+        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 528 });
         assert_eq!(l.shadow.right(), l.window.w);
         assert_eq!(l.shadow.bottom(), l.window.h);
         assert_eq!(l.margin, 8);
@@ -400,7 +454,7 @@ mod tests {
     fn layout_rows_do_not_overlap() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
-            let sections = [l.header, l.hero, l.grid, l.controls, l.info];
+            let sections = [l.header, l.hero, l.grid, l.health, l.controls, l.info];
             for (i, a) in sections.iter().enumerate() {
                 for b in &sections[i + 1..] {
                     assert!(!a.overlaps(b), "sections overlap at {dpi} dpi");
@@ -436,6 +490,30 @@ mod tests {
     }
 
     #[test]
+    fn health_strip_attaches_to_the_grid_and_tiles() {
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            assert_eq!(l.health.x, l.grid.x);
+            assert_eq!(l.health.w, l.grid.w);
+            assert_eq!(l.health.y, l.grid.bottom());
+            assert_eq!(l.health_cells[0].x, l.health.x);
+            assert_eq!(l.health_cells[3].right(), l.health.right());
+            for (i, cell) in l.health_cells.iter().enumerate() {
+                assert!(cell.y >= l.health.y && cell.bottom() <= l.health.bottom());
+                if i > 0 {
+                    assert_eq!(cell.x, l.health_cells[i - 1].right());
+                }
+                let label = l.health_labels[i];
+                let value = l.health_values[i];
+                assert!(label.x >= cell.x && label.right() <= cell.right());
+                assert!(value.x >= cell.x && value.right() <= cell.right());
+                assert!(label.bottom() <= value.y);
+                assert!(value.bottom() <= cell.bottom());
+            }
+        }
+    }
+
+    #[test]
     fn control_rows_and_radios_fit() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
@@ -465,5 +543,10 @@ mod tests {
 
         let offset = Rect { x: 100, y: 50, w: 800, h: 600 };
         assert_eq!(anchor((412, 512), 8, offset), (480, 130));
+
+        // 200% sheet is 1080 px tall; a 1040 px work area clamps it to the top
+        // instead of dropping it off-screen.
+        let low_work = Rect { x: 0, y: 0, w: 1920, h: 1040 };
+        assert_eq!(anchor((824, 1080), 16, low_work), (1080, 0));
     }
 }

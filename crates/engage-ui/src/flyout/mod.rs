@@ -112,6 +112,7 @@ struct Fonts {
     label: HFONT,
     value: HFONT,
     info: HFONT,
+    health_value: HFONT,
     control: HFONT,
     repair: HFONT,
 }
@@ -123,6 +124,8 @@ struct Controls {
     power: HWND,
     labels: [HWND; 8],
     values: [HWND; 8],
+    health_labels: [HWND; 4],
+    health_values: [HWND; 4],
     info: HWND,
     note: HWND,
     radios: [HWND; 3],
@@ -174,6 +177,30 @@ impl Controls {
 
         let info = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.info);
         let note = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.limit_note);
+
+        let health_label_text = [w!("HEALTH"), w!("FULL"), w!("CYCLES"), w!("DESIGN")];
+        let mut health_labels = [HWND::default(); 4];
+        let mut health_values = [HWND::default(); 4];
+        for i in 0..4 {
+            health_labels[i] = child(
+                parent,
+                instance,
+                w!("STATIC"),
+                health_label_text[i],
+                text_style,
+                0,
+                &layout.health_labels[i],
+            );
+            health_values[i] = child(
+                parent,
+                instance,
+                w!("STATIC"),
+                w!(""),
+                text_style,
+                0,
+                &layout.health_values[i],
+            );
+        }
 
         let limit_labels = [w!("70%"), w!("80%"), w!("90%")];
         let limit_ids = [ID_LIMIT_70, ID_LIMIT_80, ID_LIMIT_90];
@@ -230,6 +257,8 @@ impl Controls {
             power,
             labels,
             values,
+            health_labels,
+            health_values,
             info,
             note,
             radios,
@@ -369,6 +398,7 @@ unsafe fn refresh_controls() {
     let controls = &*raw;
     let status = sampler::cached_status();
     let action_error = sampler::last_action_error();
+    let diagnostics_notice = sampler::diagnostics_notice();
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -380,6 +410,8 @@ unsafe fn refresh_controls() {
         action_error: action_error.as_deref(),
         telemetry: sampler::cached_telemetry(),
         telemetry_enabled: sampler::telemetry_enabled(),
+        diagnostics_pending: sampler::diagnostics_pending(),
+        diagnostics_notice: diagnostics_notice.as_deref(),
         now_unix,
     };
     apply_model(hwnd, controls, &model::build(&input));
@@ -402,6 +434,19 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
             set_text(controls.values[i], &field.value);
         }
     }
+
+    let health_values = [
+        vm.health.health.as_str(),
+        vm.health.full.as_str(),
+        vm.health.cycles.as_str(),
+        vm.health.design.as_deref().unwrap_or(""),
+    ];
+    for (i, value) in health_values.iter().enumerate() {
+        set_text(controls.health_values[i], value);
+    }
+    let design = vm.health.design.is_some();
+    set_visible(controls.health_labels[3], design);
+    set_visible(controls.health_values[3], design);
 
     let radios = vm.limit_kind == model::LimitKind::Radios;
     for (i, radio) in controls.radios.iter().enumerate() {
@@ -474,6 +519,10 @@ unsafe fn relayout(hwnd: HWND) {
             place(controls.values[i], &geometry.grid_values[r][c]);
         }
     }
+    for i in 0..4 {
+        place(controls.health_labels[i], &geometry.health_labels[i]);
+        place(controls.health_values[i], &geometry.health_values[i]);
+    }
     for (radio, rect) in controls.radios.iter().zip(geometry.radios.iter()) {
         place(*radio, rect);
     }
@@ -505,6 +554,10 @@ unsafe fn apply_fonts(controls: &Controls) {
         set_font(controls.labels[i], f.label);
         set_font(controls.values[i], f.value);
     }
+    for i in 0..4 {
+        set_font(controls.health_labels[i], f.label);
+        set_font(controls.health_values[i], f.health_value);
+    }
     for radio in controls.radios {
         set_font(radio, f.control);
     }
@@ -522,6 +575,7 @@ unsafe fn create_fonts(dpi: u32) -> Fonts {
         label: create_font(dpi, 8, 700, w!("Consolas")),
         value: create_font(dpi, 10, 600, w!("Segoe UI")),
         info: create_font(dpi, 9, 700, w!("Consolas")),
+        health_value: create_font(dpi, 9, 600, w!("Segoe UI")),
         control: create_font(dpi, 9, 600, w!("Segoe UI")),
         repair: create_font(dpi, 11, 400, w!("Arial Black")),
     }
@@ -539,6 +593,7 @@ unsafe fn delete_fonts(fonts: &Fonts) {
         fonts.label,
         fonts.value,
         fonts.info,
+        fonts.health_value,
         fonts.control,
         fonts.repair,
     ] {
@@ -818,6 +873,50 @@ unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
         p.ink,
     );
 
+    // Health strip attached under the grid: sides and bottom, top shared.
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.health.x,
+            y: l.health.y,
+            w: line,
+            h: l.health.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.health.right() - line,
+            y: l.health.y,
+            w: line,
+            h: l.health.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.health.x,
+            y: l.health.bottom() - line,
+            w: l.health.w,
+            h: line,
+        },
+        p.ink,
+    );
+    for cell in l.health_cells.iter().skip(1) {
+        fill(
+            hdc,
+            &layout::Rect {
+                x: cell.x,
+                y: l.health.y,
+                w: line,
+                h: l.health.h,
+            },
+            p.ink,
+        );
+    }
+
     let raw = CONTROLS.load(Ordering::SeqCst);
     if raw.is_null() {
         return;
@@ -1039,6 +1138,10 @@ unsafe extern "system" fn flyout_wnd_proc(
         msg if msg == sampler::WM_APP_ACTION_DONE => {
             refresh_controls();
             sampler::request_refresh();
+            LRESULT(0)
+        }
+        msg if msg == sampler::WM_APP_DIAGNOSTICS => {
+            refresh_controls();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
