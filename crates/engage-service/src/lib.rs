@@ -1,13 +1,14 @@
 //! Project Engage - Windows Service Engine Library
 
+pub mod diagnostics;
 pub mod hardware;
+pub mod health;
 pub mod ipc_server;
 pub mod power_events;
 pub mod state;
 
 use engage_hal::detector::detect_controller;
 use engage_hal::traits::ChargeController;
-use engage_ipc::DEFAULT_CONFIG_PATH;
 use hardware::HardwareExecutor;
 use ipc_server::IpcServer;
 use power_events::PowerEventListener;
@@ -58,14 +59,14 @@ pub fn log_hardware_error(operation: &str, error: &str) {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let dir = std::path::Path::new(DEFAULT_CONFIG_PATH)
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let _ = std::fs::create_dir_all(dir);
+    let path = diagnostics::service_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("service.log"))
+        .open(&path)
     {
         let _ = writeln!(file, "{timestamp} [{operation}] {error}");
     }
@@ -171,6 +172,15 @@ pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Initialize shared state (config only; no hardware call here)
     let controller: Arc<dyn ChargeController> = controller.into();
     let state = Arc::new(Mutex::new(ServiceState::new(controller.clone())));
+    if let Ok(mut s) = state.lock() {
+        s.record_event("service start".to_string());
+    }
+
+    // 2b. Battery health cache: a background worker refreshes the ACPI health
+    // classes at most every 60 s. WMI never runs on the status or executor
+    // paths; a hung provider can only stall the worker.
+    let health = Arc::new(health::HealthCache::spawn());
+    health.request_refresh();
 
     // 3. Start the single hardware executor. The loaded config is marked
     // limit_dirty, so this first Reconcile applies the limit: it replaces the
@@ -180,14 +190,17 @@ pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Start Named Pipe IPC Server
     let ipc_server = IpcServer::new();
-    ipc_server.start(state.clone(), executor.clone());
+    ipc_server.start(state.clone(), executor.clone(), health.clone());
 
     // 5. Register Event-Driven Power Setting Notifications (Win32 API, 0% CPU polling)
-    let _hwnd = PowerEventListener::start(state, executor.clone())?;
+    let _hwnd = PowerEventListener::start(state.clone(), executor.clone())?;
 
     // 6. Enter event-driven message loop (Zero CPU, awakened only by OS events)
     println!("[engage-service] Entering Win32 Event Loop. Zero CPU Polling active.");
     PowerEventListener::run_event_loop();
+    if let Ok(mut s) = state.lock() {
+        s.record_event("service stop".to_string());
+    }
 
     Ok(())
 }

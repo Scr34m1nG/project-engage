@@ -119,7 +119,8 @@ fn reconcile_once(
 
     // 3. Record results under the lock. Every hardware step counts: the
     // reply is Ok only when all steps succeeded; the first error (in apply
-    // order) is what IPC reports and what last_error keeps.
+    // order) is what IPC reports and what last_error keeps. Protection
+    // events (limit applied / hardware error) are recorded here too.
     let mut first_error: Option<String> = None;
     for (operation, result) in &steps {
         if let Err(e) = result {
@@ -143,9 +144,21 @@ fn reconcile_once(
             {
                 s.limit_dirty = false;
             }
+            match &apply_result {
+                Some(Ok(())) => s.record_event(format!("limit applied {apply_target}%")),
+                Some(Err(e)) => s.record_event(format!(
+                    "hardware error: apply_limit {apply_target}% failed: {e}"
+                )),
+                None => {}
+            }
         }
         if !steps.is_empty() {
             s.last_error = first_error;
+            for (operation, result) in &steps {
+                if let Err(e) = result {
+                    s.record_event(format!("hardware error: {operation}: {e}"));
+                }
+            }
         }
     }
 
@@ -157,6 +170,7 @@ mod tests {
     use super::*;
     use engage_hal::traits::CapabilityTier;
     use engage_ipc::AppConfig;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
@@ -236,9 +250,17 @@ mod tests {
     }
 
     fn test_state(controller: Arc<GuardedController>) -> Arc<Mutex<ServiceState>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         Arc::new(Mutex::new(ServiceState {
             controller,
             config: AppConfig::default(),
+            config_path: std::env::temp_dir().join(format!(
+                "engage-m4a-hw-{}-{}.json",
+                std::process::id(),
+                n
+            )),
             last_battery_pct: 0,
             is_plugged_in: false,
             is_charging: false,
@@ -249,6 +271,7 @@ mod tests {
             limit_dirty: true,
             last_error: None,
             last_apply_unix: 0,
+            events: VecDeque::new(),
         }))
     }
 

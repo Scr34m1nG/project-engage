@@ -1,7 +1,9 @@
 //! Named Pipe IPC Server (\\.\pipe\ProjectEngageIPC)
 //! Serves requests from engage-ui (Session 1) to engage-service (Session 0)
 
+use crate::diagnostics;
 use crate::hardware::HardwareExecutor;
+use crate::health::HealthCache;
 use crate::power_events::query_power_status;
 use crate::state::ServiceState;
 use engage_ipc::{is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME};
@@ -55,7 +57,12 @@ impl IpcServer {
     }
 
     /// Spawns the IPC server thread
-    pub fn start(&self, state: Arc<Mutex<ServiceState>>, executor: HardwareExecutor) {
+    pub fn start(
+        &self,
+        state: Arc<Mutex<ServiceState>>,
+        executor: HardwareExecutor,
+        health: Arc<HealthCache>,
+    ) {
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
 
@@ -124,11 +131,12 @@ impl IpcServer {
                     let client = PipeHandle(pipe.0 as usize);
                     let client_state = state.clone();
                     let client_executor = executor.clone();
+                    let client_health = health.clone();
                     thread::spawn(move || {
                         // Bind the whole wrapper; `client.0` alone would capture the
                         // raw pointer, which is not Send.
                         let pipe = client.raw();
-                        Self::handle_client(pipe, &client_state, &client_executor);
+                        Self::handle_client(pipe, &client_state, &client_executor, &client_health);
                         let _ = DisconnectNamedPipe(pipe);
                         let _ = CloseHandle(pipe);
                     });
@@ -143,14 +151,19 @@ impl IpcServer {
         });
     }
 
-    fn handle_client(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>, executor: &HardwareExecutor) {
+    fn handle_client(
+        pipe: HANDLE,
+        state: &Arc<Mutex<ServiceState>>,
+        executor: &HardwareExecutor,
+        health: &HealthCache,
+    ) {
         unsafe {
             let mut buffer = [0u8; 4096];
             let mut bytes_read = 0u32;
 
             if ReadFile(pipe, Some(&mut buffer), Some(&mut bytes_read), None).is_ok() && bytes_read > 0 {
                 let req_str = String::from_utf8_lossy(&buffer[..bytes_read as usize]);
-                let response = Self::dispatch_request(&req_str, state, executor);
+                let response = Self::dispatch_request(&req_str, state, executor, health);
 
                 if let Ok(json_out) = response.to_json_line() {
                     let bytes = json_out.as_bytes();
@@ -165,6 +178,7 @@ impl IpcServer {
         req_str: &str,
         state: &Arc<Mutex<ServiceState>>,
         executor: &HardwareExecutor,
+        health: &HealthCache,
     ) -> IpcResponse {
         let req = match IpcRequest::from_json_line(req_str) {
             Ok(r) => r,
@@ -191,7 +205,7 @@ impl IpcServer {
                     Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
                 };
                 let (pct, plugged, charging) = query_power_status();
-                Self::respond(&s, pct, plugged, charging, None, true, "Status OK".to_string())
+                Self::respond(&s, pct, plugged, charging, None, true, "Status OK".to_string(), health)
             }
             IpcRequest::GetTelemetry => {
                 let s = match state.lock() {
@@ -200,13 +214,86 @@ impl IpcServer {
                 };
                 let (pct, plugged, charging) = query_power_status();
                 Self::respond(
-                    &s, pct, plugged, charging, telemetry, true, "Telemetry OK".to_string(),
+                    &s, pct, plugged, charging, telemetry, true, "Telemetry OK".to_string(), health,
                 )
             }
-            IpcRequest::SetLimit { percent } => Self::change_limit(state, executor, percent),
-            IpcRequest::SetOneShotFull { enabled } => {
-                Self::change_one_shot(state, executor, enabled)
+            IpcRequest::GetHealth => {
+                // Wake the worker on demand; the response itself only reads
+                // the cache, so a hung WMI provider can never block IPC.
+                health.request_refresh();
+                let s = match state.lock() {
+                    Ok(guard) => guard,
+                    Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+                };
+                let (pct, plugged, charging) = query_power_status();
+                Self::respond(&s, pct, plugged, charging, None, true, "Health OK".to_string(), health)
             }
+            IpcRequest::GetDiagnostics => Self::build_diagnostics(state, health),
+            IpcRequest::SetLimit { percent } => {
+                Self::change_limit(state, executor, percent, health)
+            }
+            IpcRequest::SetOneShotFull { enabled } => {
+                Self::change_one_shot(state, executor, enabled, health)
+            }
+        }
+    }
+
+    /// Diagnostics snapshot. Everything is copied out under the state lock,
+    /// the lock is released, and only then is the service log read or the OS
+    /// description queried: a slow disk or WMI provider must never block
+    /// hardware control.
+    fn build_diagnostics(
+        state: &Arc<Mutex<ServiceState>>,
+        health: &HealthCache,
+    ) -> IpcResponse {
+        let (vendor, model, capability, config, events, last_error, last_apply_unix, cached_health) = {
+            let s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            (
+                s.controller.vendor_name().to_string(),
+                s.controller.model_name().to_string(),
+                s.controller.capability_tier().to_string(),
+                s.config.clone(),
+                s.events.iter().cloned().collect::<Vec<String>>(),
+                s.last_error.clone(),
+                s.last_apply_unix,
+                health.cached(),
+            )
+        };
+        let service_log = diagnostics::last_log_lines_at(
+            &diagnostics::service_log_path(),
+            diagnostics::SERVICE_LOG_LINES,
+        );
+        let snapshot = diagnostics::build_snapshot(
+            &diagnostics::os_description(),
+            &vendor,
+            &model,
+            &capability,
+            &config,
+            events,
+            service_log,
+        );
+        let (pct, plugged, charging) = query_power_status();
+        IpcResponse {
+            success: true,
+            vendor,
+            model,
+            capability,
+            active_limit: config.active_limit,
+            previous_limit: config.previous_limit,
+            one_shot_active: config.one_shot_active,
+            battery_percent: pct,
+            is_plugged_in: plugged,
+            is_charging: charging,
+            telemetry: None,
+            message: "Diagnostics OK".to_string(),
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            last_error,
+            last_apply_unix,
+            health: cached_health,
+            diagnostics: Some(snapshot),
         }
     }
 
@@ -216,6 +303,7 @@ impl IpcServer {
         state: &Arc<Mutex<ServiceState>>,
         executor: &HardwareExecutor,
         percent: u8,
+        health: &HealthCache,
     ) -> IpcResponse {
         let rejection = {
             let mut s = match state.lock() {
@@ -227,12 +315,14 @@ impl IpcServer {
                 Some(Self::respond(
                     &s, pct, plugged, charging, None, false,
                     format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."),
+                    health,
                 ))
             } else {
                 s.set_limit_config(percent).err().map(|e| {
                     Self::respond(
                         &s, pct, plugged, charging, None, false,
                         format!("Failed to set limit: {e}"),
+                        health,
                     )
                 })
             }
@@ -251,14 +341,17 @@ impl IpcServer {
             Some(Ok(())) => Self::respond(
                 &s, pct, plugged, charging, None, true,
                 format!("Successfully set limit to {percent}%"),
+                health,
             ),
             Some(Err(e)) => Self::respond(
                 &s, pct, plugged, charging, None, false,
                 format!("Hardware rejected limit {percent}%: {e}"),
+                health,
             ),
             None => Self::respond(
                 &s, pct, plugged, charging, None, false,
                 format!("Hardware apply timed out for limit {percent}%; the next power event retries"),
+                health,
             ),
         }
     }
@@ -267,6 +360,7 @@ impl IpcServer {
         state: &Arc<Mutex<ServiceState>>,
         executor: &HardwareExecutor,
         enabled: bool,
+        health: &HealthCache,
     ) -> IpcResponse {
         let ok_message = if enabled {
             "One-Shot 100% enabled"
@@ -283,6 +377,7 @@ impl IpcServer {
                 Self::respond(
                     &s, pct, plugged, charging, None, false,
                     format!("Failed to set One-Shot: {e}"),
+                    health,
                 )
             })
         };
@@ -298,15 +393,17 @@ impl IpcServer {
         let (pct, plugged, charging) = query_power_status();
         match outcome {
             Some(Ok(())) => Self::respond(
-                &s, pct, plugged, charging, None, true, ok_message.to_string(),
+                &s, pct, plugged, charging, None, true, ok_message.to_string(), health,
             ),
             Some(Err(e)) => Self::respond(
                 &s, pct, plugged, charging, None, false,
                 format!("Failed to set One-Shot: {e}"),
+                health,
             ),
             None => Self::respond(
                 &s, pct, plugged, charging, None, false,
                 "Hardware apply timed out for one-shot; the next power event retries".to_string(),
+                health,
             ),
         }
     }
@@ -331,6 +428,7 @@ impl IpcServer {
         telemetry: Option<BatteryTelemetry>,
         success: bool,
         message: String,
+        health: &HealthCache,
     ) -> IpcResponse {
         IpcResponse {
             success,
@@ -348,6 +446,8 @@ impl IpcServer {
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             last_error: s.last_error.clone(),
             last_apply_unix: s.last_apply_unix,
+            health: health.cached(),
+            diagnostics: None,
         }
     }
 }

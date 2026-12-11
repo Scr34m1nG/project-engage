@@ -413,6 +413,8 @@ mod tests {
             service_version: "2.0.0".to_string(),
             last_error: None,
             last_apply_unix: 0,
+            health: None,
+            diagnostics: None,
         }
     }
 

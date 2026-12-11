@@ -32,6 +32,8 @@ pub enum IpcRequest {
     GetTelemetry,
     SetLimit { percent: u8 },
     SetOneShotFull { enabled: bool },
+    GetHealth,
+    GetDiagnostics,
 }
 
 impl IpcRequest {
@@ -90,6 +92,12 @@ pub struct IpcResponse {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_apply_unix: u64,
+    /// Cached battery health; `None` until the worker's first WMI sample.
+    #[serde(default)]
+    pub health: Option<BatteryHealth>,
+    /// Present only on `GetDiagnostics` replies.
+    #[serde(default)]
+    pub diagnostics: Option<DiagnosticsSnapshot>,
 }
 
 impl IpcResponse {
@@ -122,6 +130,8 @@ impl IpcResponse {
             service_version: String::new(),
             last_error: None,
             last_apply_unix: 0,
+            health: None,
+            diagnostics: None,
         }
     }
 }
@@ -129,6 +139,10 @@ impl IpcResponse {
 /// Persistent user configuration stored on disk
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AppConfig {
+    /// Config schema version. v1 files have no `config_version` key; they
+    /// parse with this default and are migrated (backup + atomic rewrite).
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub active_limit: u8,
     pub previous_limit: u8,
     pub one_shot_active: bool,
@@ -137,19 +151,60 @@ pub struct AppConfig {
     pub drain_to_threshold: bool,
 }
 
+/// Current config schema version (v2.0).
+pub const CONFIG_VERSION: u32 = 2;
+
 fn default_true() -> bool {
     true
+}
+
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CONFIG_VERSION,
             active_limit: 80,
             previous_limit: 80,
             one_shot_active: false,
             drain_to_threshold: true,
         }
     }
+}
+
+/// Standard ACPI battery health read from WMI. Every field is optional: a
+/// missing class or property is `None`, never an error and never fabricated.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct BatteryHealth {
+    #[serde(default)]
+    pub design_mwh: Option<u32>,
+    #[serde(default)]
+    pub full_mwh: Option<u32>,
+    #[serde(default)]
+    pub cycle_count: Option<u32>,
+    /// full / design * 100, clamped 0-100; `None` when either is missing.
+    #[serde(default)]
+    pub health_pct: Option<u8>,
+}
+
+/// Structured diagnostics snapshot returned by `GetDiagnostics`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DiagnosticsSnapshot {
+    pub app_version: String,
+    pub service_version: String,
+    /// OS caption + build, e.g. "Microsoft Windows 11 Home ... (build 26300)".
+    pub os: String,
+    pub vendor: String,
+    pub model: String,
+    pub capability: String,
+    /// Config serialized as JSON.
+    pub config_json: String,
+    /// Bounded protection event log (last 100).
+    pub events: Vec<String>,
+    /// Last lines of the service log (last 50).
+    pub service_log: Vec<String>,
 }
 
 #[cfg(test)]
@@ -183,6 +238,8 @@ mod tests {
             service_version: "2.0.0".to_string(),
             last_error: None,
             last_apply_unix: 1_700_000_000,
+            health: None,
+            diagnostics: None,
         };
         let json_line = res.to_json_line().unwrap();
         assert!(json_line.ends_with('\n'));
@@ -198,6 +255,80 @@ mod tests {
         assert_eq!(res.service_version, "");
         assert_eq!(res.last_error, None);
         assert_eq!(res.last_apply_unix, 0);
+        assert_eq!(res.health, None);
+        assert_eq!(res.diagnostics, None);
+    }
+
+    #[test]
+    fn test_battery_health_roundtrip() {
+        let health = BatteryHealth {
+            design_mwh: Some(50_000),
+            full_mwh: Some(41_780),
+            cycle_count: Some(12),
+            health_pct: Some(83),
+        };
+        let json = serde_json::to_string(&health).unwrap();
+        let parsed: BatteryHealth = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, health);
+    }
+
+    #[test]
+    fn test_get_health_request_roundtrip() {
+        let req = IpcRequest::GetHealth;
+        assert_eq!(
+            IpcRequest::from_json_line(&req.to_json_line().unwrap()).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn test_get_diagnostics_request_roundtrip() {
+        let req = IpcRequest::GetDiagnostics;
+        assert_eq!(
+            IpcRequest::from_json_line(&req.to_json_line().unwrap()).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_snapshot_roundtrip() {
+        let snap = DiagnosticsSnapshot {
+            app_version: "2.0.0".to_string(),
+            service_version: "2.0.0".to_string(),
+            os: "Microsoft Windows 11 (build 26300)".to_string(),
+            vendor: "Acer".to_string(),
+            model: "Nitro AN515-45".to_string(),
+            capability: "FixedToggleWithHysteresis".to_string(),
+            config_json: r#"{"config_version":2}"#.to_string(),
+            events: vec!["limit applied 80%".to_string()],
+            service_log: vec!["[engage-service] Entering Win32 Event Loop".to_string()],
+        };
+        let json = serde_json::to_string(&snap).unwrap();
+        let parsed: DiagnosticsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snap);
+    }
+
+    #[test]
+    fn test_v1_config_without_version_loads_as_version_2() {
+        let v1_json = r#"{"active_limit":70,"previous_limit":70,"one_shot_active":false,"drain_to_threshold":true}"#;
+        let cfg: AppConfig = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+        assert_eq!(cfg.active_limit, 70);
+        assert_eq!(cfg.drain_to_threshold, true);
+    }
+
+    #[test]
+    fn test_config_v2_roundtrip() {
+        let cfg = AppConfig {
+            config_version: CONFIG_VERSION,
+            active_limit: 90,
+            previous_limit: 80,
+            one_shot_active: true,
+            drain_to_threshold: false,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
     }
 
     #[test]
@@ -242,6 +373,8 @@ mod tests {
         assert_eq!(res.service_version, "");
         assert_eq!(res.last_error, None);
         assert_eq!(res.last_apply_unix, 0);
+        assert!(res.health.is_none());
+        assert!(res.diagnostics.is_none());
     }
 
     #[test]

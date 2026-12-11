@@ -5,9 +5,14 @@
 //! executor (`crate::hardware`).
 
 use engage_hal::traits::{CapabilityTier, ChargeController};
-use engage_ipc::{is_valid_limit, AppConfig, DRAIN_TRIGGER_MARGIN_PCT, DEFAULT_CONFIG_PATH};
+use engage_ipc::{
+    is_valid_limit, AppConfig, CONFIG_VERSION, DRAIN_TRIGGER_MARGIN_PCT, DEFAULT_CONFIG_PATH,
+};
+use std::collections::VecDeque;
 use std::fs;
-use std::sync::Arc;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// What the executor must run on the hardware after a state decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +30,10 @@ pub enum PowerAction {
 pub struct ServiceState {
     pub controller: Arc<dyn ChargeController>,
     pub config: AppConfig,
+    /// Config file this state persists to. Production uses the ProgramData
+    /// default; tests inject a unique per-test temp path (the old shared
+    /// fixed `cfg!(test)` temp path was a parallel-test hazard).
+    pub config_path: PathBuf,
     pub last_battery_pct: u8,
     pub is_plugged_in: bool,
     pub is_charging: bool,
@@ -40,13 +49,22 @@ pub struct ServiceState {
     pub limit_dirty: bool,
     pub last_error: Option<String>,
     pub last_apply_unix: u64,
+    /// Bounded protection event log (last `MAX_EVENTS`) for diagnostics:
+    /// limit applied, one-shot on/off, drain start/stop, hardware errors,
+    /// service start/stop. Never the 1 Hz status reads.
+    pub events: VecDeque<String>,
 }
 
 impl ServiceState {
     /// Loads config only. Hardware is never touched here: the loaded config
     /// starts `limit_dirty`, so the executor's first Reconcile applies it.
     pub fn new(controller: Arc<dyn ChargeController>) -> Self {
-        let config = Self::load_config();
+        Self::with_config_path(controller, PathBuf::from(DEFAULT_CONFIG_PATH))
+    }
+
+    /// Pins the config location; production always uses `new` (ProgramData).
+    fn with_config_path(controller: Arc<dyn ChargeController>, config_path: PathBuf) -> Self {
+        let config = load_config_at(&config_path);
         println!(
             "[engage-service::state] Initialized for {} ({}) [{}] with active limit {}%",
             controller.vendor_name(),
@@ -58,6 +76,7 @@ impl ServiceState {
         Self {
             controller,
             config,
+            config_path,
             last_battery_pct: 0,
             is_plugged_in: false,
             is_charging: false,
@@ -68,34 +87,26 @@ impl ServiceState {
             limit_dirty: true,
             last_error: None,
             last_apply_unix: 0,
+            events: VecDeque::with_capacity(MAX_EVENTS),
         }
     }
 
-    /// Load config from C:\ProgramData\ProjectEngage\config.json or create default
+    /// Load config from the default ProgramData path (production).
     pub fn load_config() -> AppConfig {
-        if let Ok(data) = fs::read_to_string(config_path()) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&data) {
-                return cfg;
-            }
-        }
-        let default_cfg = AppConfig::default();
-        let _ = Self::save_config_file(&default_cfg);
-        default_cfg
+        load_config_at(&config_path())
     }
 
     pub fn save_config(&self) -> Result<(), String> {
-        Self::save_config_file(&self.config)
+        save_config_file_at(&self.config_path, &self.config)
     }
 
-    fn save_config_file(cfg: &AppConfig) -> Result<(), String> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    /// Records a protection event in the bounded diagnostics buffer
+    /// (last `MAX_EVENTS`). Meaningful transitions only.
+    pub fn record_event(&mut self, message: impl Into<String>) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
         }
-        let json = serde_json::to_string_pretty(cfg)
-            .map_err(|e| format!("Failed to serialize config: {e}"))?;
-        fs::write(path, json).map_err(|e| format!("Failed to write config file: {e}"))?;
-        Ok(())
+        self.events.push_back(message.into());
     }
 
     /// A physically running drain was cancelled by a config change: the
@@ -130,6 +141,7 @@ impl ServiceState {
             }
             self.config.active_limit = 100;
             self.config.one_shot_active = true;
+            self.record_event("one-shot 100% enabled".to_string());
             println!(
                 "[engage-service::state] One-Shot 100% activated (previous limit was {}%)",
                 self.config.previous_limit
@@ -137,6 +149,10 @@ impl ServiceState {
         } else {
             self.config.active_limit = self.config.previous_limit;
             self.config.one_shot_active = false;
+            self.record_event(format!(
+                "one-shot 100% disabled, reverted to {}%",
+                self.config.active_limit
+            ));
             println!(
                 "[engage-service::state] One-Shot 100% disabled, reverted to {}%",
                 self.config.active_limit
@@ -179,6 +195,7 @@ impl ServiceState {
             self.limit_dirty = true;
             self.cancel_drain_intent();
             self.bypass_latch = false;
+            self.record_event(format!("one-shot 100% reverted to {prev}%"));
             let _ = self.save_config();
             return Some(PowerAction::ApplyLimit(prev));
         }
@@ -190,6 +207,7 @@ impl ServiceState {
                 self.bypass_latch = false;
                 if self.drain_active {
                     self.drain_active = false;
+                    self.record_event("drain to threshold stopped (unplugged)".to_string());
                     return Some(PowerAction::StopDrain);
                 }
                 return None;
@@ -198,6 +216,7 @@ impl ServiceState {
             if self.config.one_shot_active {
                 if self.drain_active {
                     self.drain_active = false;
+                    self.record_event("drain to threshold stopped (one-shot 100%)".to_string());
                     return Some(PowerAction::StopDrain);
                 }
                 return None;
@@ -207,6 +226,7 @@ impl ServiceState {
                 if pct <= target {
                     self.bypass_latch = false;
                     self.drain_active = false;
+                    self.record_event(format!("drain to threshold stopped at {pct}%"));
                     println!(
                         "[engage-service::state] Drain reached threshold ({}%). Stopping, holding at limit.",
                         pct
@@ -224,6 +244,9 @@ impl ServiceState {
             // overshoot must never start one.
             if can_drain && !charging && pct > target + DRAIN_TRIGGER_MARGIN_PCT {
                 self.drain_active = true;
+                self.record_event(format!(
+                    "drain to threshold started at {pct}% (limit {target}%)"
+                ));
                 println!(
                     "[engage-service::state] Battery ({}%) above limit ({}%) while plugged. Starting drain to threshold.",
                     pct, target
@@ -270,15 +293,81 @@ fn bypass_action(pct: u8, charging: bool, target: u8, latched: bool) -> Option<b
     }
 }
 
-/// Persistent config location. Tests never touch the real ProgramData file:
-/// they read and write a temp path instead, so `cargo test` cannot clobber an
-/// installed service's settings.
-fn config_path() -> std::path::PathBuf {
-    if cfg!(test) {
-        std::env::temp_dir().join("engage-service-test-config.json")
-    } else {
-        std::path::PathBuf::from(DEFAULT_CONFIG_PATH)
+/// Production config location. Tests never touch the real ProgramData file:
+/// they construct `ServiceState` with a unique per-test temp path or call
+/// `load_config_at` / `save_config_file_at` directly.
+fn config_path() -> PathBuf {
+    PathBuf::from(DEFAULT_CONFIG_PATH)
+}
+
+/// Maximum protection events kept for diagnostics.
+const MAX_EVENTS: usize = 100;
+
+/// Serializes config saves so concurrent IPC SetLimit handlers never collide
+/// on the shared temp file name.
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Loads config from `path`, migrating a v1 file in place: the v1 file is
+/// backed up once to `config.v1.bak.json` (never overwritten), then the
+/// normalized v2 config is written atomically.
+fn load_config_at(path: &Path) -> AppConfig {
+    let raw = fs::read_to_string(path).ok();
+    let file_is_v1 = raw
+        .as_deref()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .map(|value| value.get("config_version").is_none())
+        .unwrap_or(false);
+    let parsed = raw
+        .as_deref()
+        .and_then(|data| serde_json::from_str::<AppConfig>(data).ok());
+
+    // No file (fresh install), corrupt file, or pre-v2 file: normalize on disk.
+    let needs_rewrite = match (&raw, parsed.as_ref()) {
+        (None, _) | (Some(_), None) => true,
+        (Some(_), Some(cfg)) => file_is_v1 || cfg.config_version != CONFIG_VERSION,
+    };
+    let mut cfg = parsed.unwrap_or_default();
+    if needs_rewrite {
+        if file_is_v1 {
+            backup_v1_config_once(path);
+        }
+        cfg.config_version = CONFIG_VERSION;
+        let _ = save_config_file_at(path, &cfg);
     }
+    cfg
+}
+
+/// Copies a v1 config to `config.v1.bak.json` exactly once.
+fn backup_v1_config_once(path: &Path) {
+    let backup = path.with_file_name("config.v1.bak.json");
+    if backup.exists() {
+        return;
+    }
+    if let Err(e) = fs::copy(path, &backup) {
+        println!("[engage-service::state] v1 config backup failed: {e}");
+    }
+}
+
+/// Atomic write: `config.json.tmp` in the same directory, flushed and synced,
+/// then renamed over `config.json`. A failure before the rename leaves the
+/// previous file byte-identical; a crash can never truncate the active config.
+fn save_config_file_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let _guard = CONFIG_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("Failed to serialize config: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)
+        .map_err(|e| format!("Failed to create {}: {e}", tmp.display()))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))?;
+    Ok(())
 }
 
 /// One-Shot 100% ends at full charge, or shortly after the charger is removed.
@@ -291,12 +380,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+
     fn test_state() -> ServiceState {
         ServiceState {
             controller: std::sync::Arc::new(
                 engage_hal::vendors::acer::AcerController::new("Nitro AN515-45"),
             ),
             config: AppConfig::default(),
+            config_path: unique_test_dir("state").join("config.json"),
             last_battery_pct: 0,
             is_plugged_in: false,
             is_charging: false,
@@ -307,7 +398,135 @@ mod tests {
             limit_dirty: false,
             last_error: None,
             last_apply_unix: 0,
+            events: VecDeque::new(),
         }
+    }
+
+    /// Per-test unique temp directory: parallel tests must never share one
+    /// config path (the old fixed `cfg!(test)` temp path did).
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join(format!("engage-m4a-{}-{}-{}", std::process::id(), n, tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const V1_CONFIG_JSON: &str =
+        r#"{"active_limit":70,"previous_limit":70,"one_shot_active":false,"drain_to_threshold":true}"#;
+
+    #[test]
+    fn v1_config_loads_with_defaults_backs_up_once_and_rewrites_v2() {
+        let dir = unique_test_dir("v1");
+        let path = dir.join("config.json");
+        std::fs::write(&path, V1_CONFIG_JSON).unwrap();
+
+        let cfg = load_config_at(&path);
+        assert_eq!(cfg.config_version, 2);
+        assert_eq!(cfg.active_limit, 70);
+        assert_eq!(cfg.previous_limit, 70);
+        assert!(!cfg.one_shot_active);
+        assert!(cfg.drain_to_threshold);
+
+        let backup = dir.join("config.v1.bak.json");
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), V1_CONFIG_JSON);
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("\"config_version\": 2"),
+            "normalized v2 on disk: {on_disk}"
+        );
+        assert!(on_disk.contains("\"active_limit\": 70"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_backup_happens_only_once() {
+        let dir = unique_test_dir("backup-once");
+        let path = dir.join("config.json");
+        std::fs::write(&path, V1_CONFIG_JSON).unwrap();
+        let _ = load_config_at(&path);
+
+        // A later v1-shaped file must not overwrite the first backup.
+        std::fs::write(
+            &path,
+            r#"{"active_limit":90,"previous_limit":90,"one_shot_active":false,"drain_to_threshold":false}"#,
+        )
+        .unwrap();
+        let cfg = load_config_at(&path);
+        assert_eq!(cfg.active_limit, 90);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.v1.bak.json")).unwrap(),
+            V1_CONFIG_JSON
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_config_loads_without_rewrite_or_backup() {
+        let dir = unique_test_dir("v2");
+        let path = dir.join("config.json");
+        let v2 = r#"{"config_version":2,"active_limit":80,"previous_limit":80,"one_shot_active":false,"drain_to_threshold":true}"#;
+        std::fs::write(&path, v2).unwrap();
+
+        let cfg = load_config_at(&path);
+        assert_eq!(cfg.config_version, 2);
+        assert_eq!(cfg.active_limit, 80);
+        assert!(!dir.join("config.v1.bak.json").exists());
+        // No rewrite: the bytes on disk are untouched.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_config_creates_the_v2_default() {
+        let dir = unique_test_dir("missing");
+        let path = dir.join("config.json");
+
+        let cfg = load_config_at(&path);
+        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(cfg.config_version, 2);
+        assert!(path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_failure_leaves_the_previous_config_intact() {
+        let dir = unique_test_dir("atomic");
+        let path = dir.join("config.json");
+        let original = r#"{"config_version":2,"active_limit":80,"previous_limit":80,"one_shot_active":false,"drain_to_threshold":true}"#;
+        std::fs::write(&path, original).unwrap();
+        // A directory squatting on the temp path makes the temp write fail.
+        std::fs::create_dir(dir.join("config.json.tmp")).unwrap();
+
+        let cfg = AppConfig {
+            config_version: 2,
+            active_limit: 90,
+            previous_limit: 90,
+            one_shot_active: false,
+            drain_to_threshold: false,
+        };
+        assert!(save_config_file_at(&path, &cfg).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_event_caps_at_100_and_keeps_order() {
+        let mut s = test_state();
+        for i in 0..120 {
+            s.record_event(format!("event {i}"));
+        }
+        assert_eq!(s.events.len(), 100);
+        assert_eq!(s.events.front().map(|e| e.as_str()), Some("event 20"));
+        assert_eq!(s.events.back().map(|e| e.as_str()), Some("event 119"));
     }
 
     /// Controller fake that counts hardware calls; state tests assert that
@@ -410,7 +629,11 @@ mod tests {
     #[test]
     fn new_marks_limit_dirty_without_touching_hardware() {
         let (_initial, controller) = counting_state();
-        let s = ServiceState::new(controller.clone());
+        // Never the real ProgramData path: inject a unique per-test temp path.
+        let s = ServiceState::with_config_path(
+            controller.clone(),
+            unique_test_dir("new").join("config.json"),
+        );
         assert!(s.limit_dirty);
         assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
         assert_eq!(s.last_apply_unix, 0);

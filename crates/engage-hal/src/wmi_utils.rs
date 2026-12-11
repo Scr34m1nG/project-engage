@@ -22,13 +22,19 @@ pub struct WmiConnection {
 }
 
 impl WmiConnection {
-    /// Connect to root\WMI namespace
+    /// Connect to root\WMI namespace (the ACPI classes).
     pub fn connect_root_wmi() -> Result<Self, String> {
+        Self::connect_namespace(r"ROOT\WMI")
+    }
+
+    /// Connect to an arbitrary WMI namespace (e.g. ROOT\CIMV2 for the
+    /// standard OS classes).
+    pub fn connect_namespace(namespace: &str) -> Result<Self, String> {
         // S_OK means we own a COM reference; S_FALSE means the thread was already
         // initialized and only the caller owns it; an error means no reference.
         let owns_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) == S_OK };
 
-        match connect_services() {
+        match connect_services(namespace) {
             Ok(services) => Ok(Self {
                 services: Some(services),
                 owns_com,
@@ -93,6 +99,79 @@ impl WmiConnection {
 
             Ok((read("ChargeRate"), read("DischargeRate"), read("Voltage")))
         }
+    }
+
+    /// First instance of a class, for one-shot property reads.
+    fn query_first_instance(&self, class_name: &str) -> Result<IWbemClassObject, String> {
+        unsafe {
+            let flags = WBEM_GENERIC_FLAG_TYPE(
+                WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+            );
+            let query = format!("SELECT * FROM {class_name}");
+            let enumerator = self
+                .svc()?
+                .ExecQuery(
+                    &BSTR::from("WQL"),
+                    &BSTR::from(query),
+                    flags,
+                    None,
+                )
+                .map_err(|e| format!("ExecQuery({class_name}) failed: {e}"))?;
+
+            let mut objects = [None::<IWbemClassObject>];
+            let mut returned = 0u32;
+            enumerator
+                .Next(2000, &mut objects, &mut returned)
+                .ok()
+                .map_err(|e| format!("{class_name} enumeration failed: {e}"))?;
+
+            objects[0]
+                .take()
+                .ok_or_else(|| format!("{class_name} instance not found"))
+        }
+    }
+
+    /// Reads one u32 property. A missing property, a null/empty variant, or
+    /// a failed read is `None` — never 0 (a real 0 reads as `Some(0)`).
+    fn read_opt_u32(object: &IWbemClassObject, name: &str) -> Option<u32> {
+        unsafe {
+            let mut value = VARIANT::default();
+            object
+                .Get(&BSTR::from(name), 0, &mut value, None, None)
+                .ok()?;
+            u32::try_from(&value).ok()
+        }
+    }
+
+    /// Reads one string property; missing or null is `None`.
+    fn read_opt_string(object: &IWbemClassObject, name: &str) -> Option<String> {
+        unsafe {
+            let mut value = VARIANT::default();
+            object
+                .Get(&BSTR::from(name), 0, &mut value, None, None)
+                .ok()?;
+            BSTR::try_from(&value).ok().map(|b| b.to_string())
+        }
+    }
+
+    fn query_opt_u32(&self, class_name: &str, property: &str) -> Option<u32> {
+        self.query_first_instance(class_name)
+            .ok()
+            .and_then(|object| Self::read_opt_u32(&object, property))
+    }
+
+    /// Standard ACPI battery health:
+    /// (BatteryStaticData.DesignedCapacity,
+    ///  BatteryFullChargedCapacity.FullChargedCapacity,
+    ///  BatteryCycleCount.CycleCount).
+    /// A missing class, instance, or property is `None` for that field —
+    /// never an error that kills the caller, and never a fabricated 0.
+    pub fn query_battery_health(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
+        (
+            self.query_opt_u32("BatteryStaticData", "DesignedCapacity"),
+            self.query_opt_u32("BatteryFullChargedCapacity", "FullChargedCapacity"),
+            self.query_opt_u32("BatteryCycleCount", "CycleCount"),
+        )
     }
 
     /// Execute a 2-argument u32 method (common in ASUS ATK: DEVS(dev_id, ctrl_param))
@@ -373,15 +452,24 @@ impl Drop for WmiConnection {
     }
 }
 
-fn connect_services() -> Result<IWbemServices, String> {
+/// OS caption + build number from root\CIMV2\Win32_OperatingSystem.
+pub fn query_os_description() -> Result<String, String> {
+    let conn = WmiConnection::connect_namespace(r"ROOT\CIMV2")?;
+    let obj = conn.query_first_instance("Win32_OperatingSystem")?;
+    let caption = WmiConnection::read_opt_string(&obj, "Caption").unwrap_or_default();
+    let build = WmiConnection::read_opt_string(&obj, "BuildNumber").unwrap_or_default();
+    Ok(format!("{caption} (build {build})"))
+}
+
+fn connect_services(namespace: &str) -> Result<IWbemServices, String> {
     unsafe {
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("Failed to create WbemLocator: {e}"))?;
 
-        let resource = BSTR::from(r"ROOT\WMI");
+        let resource = BSTR::from(namespace);
         let services = locator
             .ConnectServer(&resource, None, None, None, 0, None, None)
-            .map_err(|e| format!("Failed to connect to ROOT\\WMI: {e}"))?;
+            .map_err(|e| format!("Failed to connect to {namespace}: {e}"))?;
 
         // Set proxy blanket for security (RPC_C_AUTHN_WINNT = 10, RPC_C_AUTHZ_NONE = 0)
         let _ = CoSetProxyBlanket(
