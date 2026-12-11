@@ -1,5 +1,6 @@
 //! Project Engage - Windows Service Engine Library
 
+pub mod hardware;
 pub mod ipc_server;
 pub mod power_events;
 pub mod state;
@@ -7,17 +8,19 @@ pub mod state;
 use engage_hal::detector::detect_controller;
 use engage_hal::traits::ChargeController;
 use engage_ipc::DEFAULT_CONFIG_PATH;
+use hardware::HardwareExecutor;
 use ipc_server::IpcServer;
 use power_events::PowerEventListener;
 use state::ServiceState;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
@@ -26,6 +29,8 @@ use windows::Win32::System::Services::{
     SERVICE_ERROR_NORMAL, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP, SERVICE_QUERY_STATUS,
     SERVICE_START, SERVICE_WIN32_OWN_PROCESS,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{MSG, PeekMessageW, PM_NOREMOVE, PostThreadMessageW, WM_QUIT};
 use windows::core::PCWSTR;
 use windows_service::{
     define_windows_service,
@@ -33,12 +38,16 @@ use windows_service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState as WinServiceState,
         ServiceStatus, ServiceType,
     },
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
 };
 
 pub const SERVICE_NAME: &str = "ProjectEngage";
 pub const SERVICE_DISPLAY_NAME: &str = "Project Engage Charge Limiter Service";
+
+/// Set by the SCM control handler; the engine's message loop checks it as a
+/// fallback for a stop whose WM_QUIT post failed.
+static ENGINE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Appends a hardware failure line to C:\ProgramData\ProjectEngage\service.log.
 /// I/O errors are ignored: logging must never break the service.
@@ -72,9 +81,43 @@ fn my_service_main(_arguments: Vec<OsString>) {
 }
 
 pub fn run_service() -> Result<(), windows_service::Error> {
+    let status_cell: Arc<Mutex<Option<ServiceStatusHandle>>> = Arc::new(Mutex::new(None));
+    let engine_thread_id = Arc::new(AtomicU32::new(0));
+
+    // The SCM can deliver Stop at any time after registration, and
+    // PostThreadMessageW(WM_QUIT) needs this thread's message queue to exist.
+    // Create the queue up front so the post cannot fail for that reason.
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+    }
+    engine_thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+
+    let cell = status_cell.clone();
+    let tid = engine_thread_id.clone();
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
+                if let Ok(guard) = cell.lock() {
+                    if let Some(handle) = guard.as_ref() {
+                        let _ = handle.set_service_status(ServiceStatus {
+                            service_type: ServiceType::OWN_PROCESS,
+                            current_state: WinServiceState::StopPending,
+                            controls_accepted: ServiceControlAccept::empty(),
+                            exit_code: ServiceExitCode::Win32(0),
+                            checkpoint: 1,
+                            wait_hint: Duration::from_secs(5),
+                            process_id: None,
+                        });
+                    }
+                }
+                ENGINE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+                let thread_id = tid.load(Ordering::SeqCst);
+                if thread_id != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -83,6 +126,7 @@ pub fn run_service() -> Result<(), windows_service::Error> {
     };
 
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
+    *status_cell.lock().unwrap() = Some(status_handle);
 
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -121,18 +165,24 @@ pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
         controller.capability_tier()
     );
 
-    // 2. Initialize shared state
+    // 2. Initialize shared state (config only; no hardware call here)
     let controller: Arc<dyn ChargeController> = controller.into();
     let state = Arc::new(Mutex::new(ServiceState::new(controller.clone())));
 
-    // 3. Start Named Pipe IPC Server
+    // 3. Start the single hardware executor. The loaded config is marked
+    // limit_dirty, so this first Reconcile applies the limit: it replaces the
+    // old startup hardware apply that used to run inside ServiceState::new.
+    let executor = HardwareExecutor::spawn(state.clone(), controller.clone());
+    executor.reconcile(None)?;
+
+    // 4. Start Named Pipe IPC Server
     let ipc_server = IpcServer::new();
-    ipc_server.start(state.clone());
+    ipc_server.start(state.clone(), executor.clone());
 
-    // 4. Register Event-Driven Power Setting Notifications (Win32 API, 0% CPU polling)
-    let _hwnd = PowerEventListener::start(state, controller)?;
+    // 5. Register Event-Driven Power Setting Notifications (Win32 API, 0% CPU polling)
+    let _hwnd = PowerEventListener::start(state, executor.clone())?;
 
-    // 5. Enter event-driven message loop (Zero CPU, awakened only by OS events)
+    // 6. Enter event-driven message loop (Zero CPU, awakened only by OS events)
     println!("[engage-service] Entering Win32 Event Loop. Zero CPU Polling active.");
     PowerEventListener::run_event_loop();
 

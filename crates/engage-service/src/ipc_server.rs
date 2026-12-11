@@ -1,12 +1,15 @@
 //! Named Pipe IPC Server (\\.\pipe\ProjectEngageIPC)
 //! Serves requests from engage-ui (Session 1) to engage-service (Session 0)
 
+use crate::hardware::HardwareExecutor;
 use crate::power_events::query_power_status;
 use crate::state::ServiceState;
 use engage_ipc::{is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{
@@ -24,6 +27,9 @@ use windows::Win32::System::Pipes::{
 /// The IPC protocol is a closed enum with no arbitrary command execution.
 const PIPE_SECURITY_DESCRIPTOR_SDDL: &str =
     r"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)";
+
+/// How long an IPC thread waits for the executor to confirm a hardware apply.
+const HARDWARE_WAIT: Duration = Duration::from_secs(2);
 
 pub struct IpcServer {
     running: Arc<AtomicBool>,
@@ -49,7 +55,7 @@ impl IpcServer {
     }
 
     /// Spawns the IPC server thread
-    pub fn start(&self, state: Arc<Mutex<ServiceState>>) {
+    pub fn start(&self, state: Arc<Mutex<ServiceState>>, executor: HardwareExecutor) {
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
 
@@ -117,11 +123,12 @@ impl IpcServer {
                     // must not stall the accept loop.
                     let client = PipeHandle(pipe.0 as usize);
                     let client_state = state.clone();
+                    let client_executor = executor.clone();
                     thread::spawn(move || {
                         // Bind the whole wrapper; `client.0` alone would capture the
                         // raw pointer, which is not Send.
                         let pipe = client.raw();
-                        Self::handle_client(pipe, &client_state);
+                        Self::handle_client(pipe, &client_state, &client_executor);
                         let _ = DisconnectNamedPipe(pipe);
                         let _ = CloseHandle(pipe);
                     });
@@ -136,14 +143,14 @@ impl IpcServer {
         });
     }
 
-    fn handle_client(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>) {
+    fn handle_client(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>, executor: &HardwareExecutor) {
         unsafe {
             let mut buffer = [0u8; 4096];
             let mut bytes_read = 0u32;
 
             if ReadFile(pipe, Some(&mut buffer), Some(&mut bytes_read), None).is_ok() && bytes_read > 0 {
                 let req_str = String::from_utf8_lossy(&buffer[..bytes_read as usize]);
-                let response = Self::dispatch_request(&req_str, state);
+                let response = Self::dispatch_request(&req_str, state, executor);
 
                 if let Ok(json_out) = response.to_json_line() {
                     let bytes = json_out.as_bytes();
@@ -154,7 +161,11 @@ impl IpcServer {
         }
     }
 
-    fn dispatch_request(req_str: &str, state: &Arc<Mutex<ServiceState>>) -> IpcResponse {
+    fn dispatch_request(
+        req_str: &str,
+        state: &Arc<Mutex<ServiceState>>,
+        executor: &HardwareExecutor,
+    ) -> IpcResponse {
         let req = match IpcRequest::from_json_line(req_str) {
             Ok(r) => r,
             Err(e) => return IpcResponse::error(format!("Invalid IPC JSON: {e}")),
@@ -173,54 +184,142 @@ impl IpcServer {
             None
         };
 
-        let mut s = match state.lock() {
+        match req {
+            IpcRequest::GetStatus => {
+                let s = match state.lock() {
+                    Ok(guard) => guard,
+                    Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+                };
+                let (pct, plugged, charging) = query_power_status();
+                Self::respond(&s, pct, plugged, charging, None, true, "Status OK".to_string())
+            }
+            IpcRequest::GetTelemetry => {
+                let s = match state.lock() {
+                    Ok(guard) => guard,
+                    Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+                };
+                let (pct, plugged, charging) = query_power_status();
+                Self::respond(
+                    &s, pct, plugged, charging, telemetry, true, "Telemetry OK".to_string(),
+                )
+            }
+            IpcRequest::SetLimit { percent } => Self::change_limit(state, executor, percent),
+            IpcRequest::SetOneShotFull { enabled } => {
+                Self::change_one_shot(state, executor, enabled)
+            }
+        }
+    }
+
+    /// Records the limit in config under the lock, then waits (bounded) for
+    /// the executor to apply it with no lock held.
+    fn change_limit(
+        state: &Arc<Mutex<ServiceState>>,
+        executor: &HardwareExecutor,
+        percent: u8,
+    ) -> IpcResponse {
+        let rejection = {
+            let mut s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            let (pct, plugged, charging) = query_power_status();
+            if !is_valid_limit(percent) {
+                Some(Self::respond(
+                    &s, pct, plugged, charging, None, false,
+                    format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."),
+                ))
+            } else {
+                s.set_limit_config(percent).err().map(|e| {
+                    Self::respond(
+                        &s, pct, plugged, charging, None, false,
+                        format!("Failed to set limit: {e}"),
+                    )
+                })
+            }
+        };
+        if let Some(resp) = rejection {
+            return resp;
+        }
+
+        let outcome = Self::await_reconcile(executor);
+        let s = match state.lock() {
             Ok(guard) => guard,
             Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
         };
-
         let (pct, plugged, charging) = query_power_status();
-
-        match req {
-            IpcRequest::GetStatus => Self::respond(
-                &s, pct, plugged, charging, None, true, "Status OK".to_string(),
+        match outcome {
+            Some(Ok(())) => Self::respond(
+                &s, pct, plugged, charging, None, true,
+                format!("Successfully set limit to {percent}%"),
             ),
-            IpcRequest::GetTelemetry => Self::respond(
-                &s, pct, plugged, charging, telemetry, true, "Telemetry OK".to_string(),
+            Some(Err(e)) => Self::respond(
+                &s, pct, plugged, charging, None, false,
+                format!("Hardware rejected limit {percent}%: {e}"),
             ),
-            IpcRequest::SetLimit { percent } => {
-                if !is_valid_limit(percent) {
-                    return Self::respond(
-                        &s, pct, plugged, charging, None, false,
-                        format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."),
-                    );
-                }
-
-                match s.set_limit(percent) {
-                    Ok(_) => Self::respond(
-                        &s, pct, plugged, charging, None, true,
-                        format!("Successfully set limit to {}%", percent),
-                    ),
-                    Err(e) => Self::respond(
-                        &s, pct, plugged, charging, None, false,
-                        format!("Hardware rejected limit {percent}%: {e}"),
-                    ),
-                }
-            }
-            IpcRequest::SetOneShotFull { enabled } => {
-                let msg = if enabled {
-                    "One-Shot 100% enabled".to_string()
-                } else {
-                    "One-Shot 100% disabled".to_string()
-                };
-                match s.set_one_shot_full(enabled) {
-                    Ok(_) => Self::respond(&s, pct, plugged, charging, None, true, msg),
-                    Err(e) => Self::respond(
-                        &s, pct, plugged, charging, None, false,
-                        format!("Failed to set One-Shot: {e}"),
-                    ),
-                }
-            }
+            None => Self::respond(
+                &s, pct, plugged, charging, None, false,
+                format!("Hardware apply timed out for limit {percent}%; the next power event retries"),
+            ),
         }
+    }
+
+    fn change_one_shot(
+        state: &Arc<Mutex<ServiceState>>,
+        executor: &HardwareExecutor,
+        enabled: bool,
+    ) -> IpcResponse {
+        let ok_message = if enabled {
+            "One-Shot 100% enabled"
+        } else {
+            "One-Shot 100% disabled"
+        };
+        let rejection = {
+            let mut s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            let (pct, plugged, charging) = query_power_status();
+            s.set_one_shot_config(enabled).err().map(|e| {
+                Self::respond(
+                    &s, pct, plugged, charging, None, false,
+                    format!("Failed to set One-Shot: {e}"),
+                )
+            })
+        };
+        if let Some(resp) = rejection {
+            return resp;
+        }
+
+        let outcome = Self::await_reconcile(executor);
+        let s = match state.lock() {
+            Ok(guard) => guard,
+            Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+        };
+        let (pct, plugged, charging) = query_power_status();
+        match outcome {
+            Some(Ok(())) => Self::respond(
+                &s, pct, plugged, charging, None, true, ok_message.to_string(),
+            ),
+            Some(Err(e)) => Self::respond(
+                &s, pct, plugged, charging, None, false,
+                format!("Failed to set One-Shot: {e}"),
+            ),
+            None => Self::respond(
+                &s, pct, plugged, charging, None, false,
+                "Hardware apply timed out for one-shot; the next power event retries".to_string(),
+            ),
+        }
+    }
+
+    /// Hands the request to the hardware executor and waits at most
+    /// HARDWARE_WAIT. The state lock is not held during any of this.
+    /// `None` means the apply did not confirm within the bound.
+    fn await_reconcile(executor: &HardwareExecutor) -> Option<Result<(), String>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Err(e) = executor.reconcile(Some(tx)) {
+            return Some(Err(format!("Hardware executor unavailable: {e}")));
+        }
+        rx.recv_timeout(HARDWARE_WAIT).ok()
     }
 
     /// Single place that builds a reply, so every field reports real service state.
@@ -246,6 +345,9 @@ impl IpcServer {
             is_charging: charging,
             telemetry,
             message,
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            last_error: s.last_error.clone(),
+            last_apply_unix: s.last_apply_unix,
         }
     }
 }

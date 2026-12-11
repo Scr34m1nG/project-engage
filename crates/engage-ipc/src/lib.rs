@@ -84,6 +84,12 @@ pub struct IpcResponse {
     #[serde(default)]
     pub telemetry: Option<BatteryTelemetry>,
     pub message: String,
+    #[serde(default)]
+    pub service_version: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_apply_unix: u64,
 }
 
 impl IpcResponse {
@@ -113,6 +119,9 @@ impl IpcResponse {
             is_charging: false,
             telemetry: None,
             message: msg.into(),
+            service_version: String::new(),
+            last_error: None,
+            last_apply_unix: 0,
         }
     }
 }
@@ -171,11 +180,24 @@ mod tests {
             is_charging: false,
             telemetry: Some(BatteryTelemetry { rate_mw: -12000, voltage_mv: 16629 }),
             message: "OK".to_string(),
+            service_version: "2.0.0".to_string(),
+            last_error: None,
+            last_apply_unix: 1_700_000_000,
         };
         let json_line = res.to_json_line().unwrap();
         assert!(json_line.ends_with('\n'));
         let parsed = IpcResponse::from_json_line(&json_line).unwrap();
         assert_eq!(res, parsed);
+    }
+
+    #[test]
+    fn test_response_without_health_fields_parses_with_defaults() {
+        let json = r#"{"success":true,"vendor":"ACER","model":"X","capability":"Y","active_limit":80,"previous_limit":80,"one_shot_active":false,"battery_percent":79,"is_plugged_in":true,"is_charging":false,"message":"OK"}"#;
+        let res = IpcResponse::from_json_line(json).unwrap();
+        assert_eq!(res.telemetry, None);
+        assert_eq!(res.service_version, "");
+        assert_eq!(res.last_error, None);
+        assert_eq!(res.last_apply_unix, 0);
     }
 
     #[test]
@@ -217,6 +239,9 @@ mod tests {
         assert_eq!(res.active_limit, 0);
         assert!(res.telemetry.is_none());
         assert_eq!(res.message, "boom");
+        assert_eq!(res.service_version, "");
+        assert_eq!(res.last_error, None);
+        assert_eq!(res.last_apply_unix, 0);
     }
 
     #[test]

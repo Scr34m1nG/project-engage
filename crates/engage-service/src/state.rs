@@ -1,12 +1,15 @@
 //! Service State and Persistent Configuration Management
+//!
+//! This module owns configuration and decisions only. It never talks to the
+//! hardware: every `ChargeController` call happens on the single hardware
+//! executor (`crate::hardware`).
 
 use engage_hal::traits::{CapabilityTier, ChargeController};
-use engage_ipc::{AppConfig, DRAIN_TRIGGER_MARGIN_PCT, DEFAULT_CONFIG_PATH};
+use engage_ipc::{is_valid_limit, AppConfig, DRAIN_TRIGGER_MARGIN_PCT, DEFAULT_CONFIG_PATH};
 use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
-/// What the caller must execute on the hardware after a power update.
+/// What the executor must run on the hardware after a state decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
     /// `true` = allow charging, `false` = hold (stop charging)
@@ -15,6 +18,8 @@ pub enum PowerAction {
     StartDrain,
     /// End the discharge and return to normal charge limiting
     StopDrain,
+    /// Write the carried charge limit (one-shot revert path)
+    ApplyLimit(u8),
 }
 
 pub struct ServiceState {
@@ -23,11 +28,23 @@ pub struct ServiceState {
     pub last_battery_pct: u8,
     pub is_plugged_in: bool,
     pub is_charging: bool,
+    /// `is_plugged_in` as of the previous power update (one-shot revert rule).
+    pub prev_plugged_in: bool,
     pub bypass_latch: bool,
     pub drain_active: bool,
+    /// Config changes cancelled a physically running drain; the executor must
+    /// call `stop_drain_to_threshold` this many times before writing the limit.
+    pub drain_stop_pending: u32,
+    /// Config changed since the last successful apply; the executor clears it
+    /// only after the hardware accepted the limit.
+    pub limit_dirty: bool,
+    pub last_error: Option<String>,
+    pub last_apply_unix: u64,
 }
 
 impl ServiceState {
+    /// Loads config only. Hardware is never touched here: the loaded config
+    /// starts `limit_dirty`, so the executor's first Reconcile applies it.
     pub fn new(controller: Arc<dyn ChargeController>) -> Self {
         let config = Self::load_config();
         println!(
@@ -38,25 +55,25 @@ impl ServiceState {
             config.active_limit
         );
 
-        let state = Self {
+        Self {
             controller,
             config,
             last_battery_pct: 0,
             is_plugged_in: false,
             is_charging: false,
+            prev_plugged_in: false,
             bypass_latch: false,
             drain_active: false,
-        };
-
-        // Apply limit on startup
-        let _ = state.apply_current_limit();
-        state
+            drain_stop_pending: 0,
+            limit_dirty: true,
+            last_error: None,
+            last_apply_unix: 0,
+        }
     }
 
     /// Load config from C:\ProgramData\ProjectEngage\config.json or create default
     pub fn load_config() -> AppConfig {
-        let path = Path::new(DEFAULT_CONFIG_PATH);
-        if let Ok(data) = fs::read_to_string(path) {
+        if let Ok(data) = fs::read_to_string(config_path()) {
             if let Ok(cfg) = serde_json::from_str::<AppConfig>(&data) {
                 return cfg;
             }
@@ -71,7 +88,7 @@ impl ServiceState {
     }
 
     fn save_config_file(cfg: &AppConfig) -> Result<(), String> {
-        let path = Path::new(DEFAULT_CONFIG_PATH);
+        let path = config_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -81,46 +98,32 @@ impl ServiceState {
         Ok(())
     }
 
-    /// Apply active limit to hardware controller
-    pub fn apply_current_limit(&self) -> Result<(), String> {
-        let limit = self.config.active_limit;
-        println!(
-            "[engage-service::state] Applying limit {}% to hardware ({})",
-            limit,
-            self.controller.vendor_name()
-        );
-        let result = self.controller.apply_limit(limit);
-        if let Err(e) = &result {
-            crate::log_hardware_error("apply_limit", e);
-        }
-        result
-    }
-
-    /// Cancel an in-flight drain, talking to the hardware immediately.
-    /// For IPC-driven paths (limit change, one-shot) which already hold the lock.
-    fn cancel_drain(&mut self) {
+    /// A physically running drain was cancelled by a config change: the
+    /// software view ends here, the executor stops the hardware drain.
+    fn cancel_drain_intent(&mut self) {
         if self.drain_active {
             self.drain_active = false;
-            let result = self.controller.stop_drain_to_threshold();
-            if let Err(e) = &result {
-                crate::log_hardware_error("stop_drain_to_threshold", e);
-            }
+            self.drain_stop_pending += 1;
         }
     }
 
-    /// Set a new charging limit
-    pub fn set_limit(&mut self, percent: u8) -> Result<(), String> {
+    /// Record a user-requested limit in config only. The executor applies it.
+    pub fn set_limit_config(&mut self, percent: u8) -> Result<(), String> {
+        if !is_valid_limit(percent) {
+            return Err(format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."));
+        }
+        self.cancel_drain_intent();
         self.bypass_latch = false;
-        self.cancel_drain();
         self.config.active_limit = percent;
         self.config.previous_limit = percent;
         self.config.one_shot_active = false;
-        let _ = self.save_config();
-        self.apply_current_limit()
+        self.limit_dirty = true;
+        println!("[engage-service::state] Limit request recorded: {percent}%");
+        self.save_config()
     }
 
-    /// Set One-Shot 100% mode
-    pub fn set_one_shot_full(&mut self, enabled: bool) -> Result<(), String> {
+    /// Record one-shot mode in config only. The executor applies it.
+    pub fn set_one_shot_config(&mut self, enabled: bool) -> Result<(), String> {
         if enabled {
             if !self.config.one_shot_active {
                 self.config.previous_limit = self.config.active_limit;
@@ -139,36 +142,45 @@ impl ServiceState {
                 self.config.active_limit
             );
         }
+        self.cancel_drain_intent();
         self.bypass_latch = false;
-        self.cancel_drain();
-        let _ = self.save_config();
-        self.apply_current_limit()
+        self.limit_dirty = true;
+        self.save_config()
     }
 
-    /// Evaluate power status changes (called by power events callback).
-    /// Returns the action the caller must apply outside the state lock.
-    pub fn handle_power_update(&mut self, pct: u8, plugged_in: bool, charging: bool) -> Option<PowerAction> {
-        let prev_plugged = self.is_plugged_in;
-
+    /// Update observed power fields only. No decision, no hardware.
+    pub fn update_power_fields(&mut self, pct: u8, plugged_in: bool, charging: bool) {
+        self.prev_plugged_in = self.is_plugged_in;
         self.last_battery_pct = pct;
         self.is_plugged_in = plugged_in;
         self.is_charging = charging;
+    }
 
-        // Rule FR-3: If one_shot_100 is active:
-        // When battery reaches 100%, OR when charger was unplugged after charging full,
-        // revert back to previous_limit.
-        if self.config.one_shot_active {
-            if one_shot_should_revert(pct, prev_plugged, plugged_in) {
-                println!(
-                    "[engage-service::state] One-Shot full condition satisfied (pct={}, plugged={}). Reverting to previous limit: {}%",
-                    pct, plugged_in, self.config.previous_limit
-                );
-                let prev = self.config.previous_limit;
-                if let Err(e) = self.set_limit(prev) {
-                    crate::log_hardware_error("set_limit", &e);
-                }
-                return None;
-            }
+    /// Pure decision from the current fields/config/controller tier. Mutates
+    /// `bypass_latch`/`drain_active` and, on one-shot revert, the config (and
+    /// saves it). The caller runs the returned action on the hardware.
+    pub fn compute_action(&mut self) -> Option<PowerAction> {
+        let pct = self.last_battery_pct;
+        let plugged_in = self.is_plugged_in;
+        let charging = self.is_charging;
+        let prev_plugged = self.prev_plugged_in;
+
+        // Rule FR-3: One-Shot 100% ends at full charge, or shortly after the
+        // charger is removed. The revert records the config and hands the
+        // limit write to the executor instead of calling hardware here.
+        if self.config.one_shot_active && one_shot_should_revert(pct, prev_plugged, plugged_in) {
+            println!(
+                "[engage-service::state] One-Shot full condition satisfied (pct={}, plugged={}). Reverting to previous limit: {}%",
+                pct, plugged_in, self.config.previous_limit
+            );
+            let prev = self.config.previous_limit;
+            self.config.active_limit = prev;
+            self.config.one_shot_active = false;
+            self.limit_dirty = true;
+            self.cancel_drain_intent();
+            self.bypass_latch = false;
+            let _ = self.save_config();
+            return Some(PowerAction::ApplyLimit(prev));
         }
 
         // Rule FR-3 / FR-2: FixedToggleWithHysteresis — latch bypass at target,
@@ -227,6 +239,17 @@ impl ServiceState {
 
         None
     }
+
+    /// Thin test/compat wrapper: update fields, then decide.
+    pub fn handle_power_update(
+        &mut self,
+        pct: u8,
+        plugged_in: bool,
+        charging: bool,
+    ) -> Option<PowerAction> {
+        self.update_power_fields(pct, plugged_in, charging);
+        self.compute_action()
+    }
 }
 
 /// Charging decision for FixedToggleWithHysteresis hardware.
@@ -247,6 +270,17 @@ fn bypass_action(pct: u8, charging: bool, target: u8, latched: bool) -> Option<b
     }
 }
 
+/// Persistent config location. Tests never touch the real ProgramData file:
+/// they read and write a temp path instead, so `cargo test` cannot clobber an
+/// installed service's settings.
+fn config_path() -> std::path::PathBuf {
+    if cfg!(test) {
+        std::env::temp_dir().join("engage-service-test-config.json")
+    } else {
+        std::path::PathBuf::from(DEFAULT_CONFIG_PATH)
+    }
+}
+
 /// One-Shot 100% ends at full charge, or shortly after the charger is removed.
 fn one_shot_should_revert(pct: u8, prev_plugged: bool, plugged_in: bool) -> bool {
     pct >= 100 || (prev_plugged && !plugged_in && pct >= 95)
@@ -255,6 +289,7 @@ fn one_shot_should_revert(pct: u8, prev_plugged: bool, plugged_in: bool) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn test_state() -> ServiceState {
         ServiceState {
@@ -265,16 +300,128 @@ mod tests {
             last_battery_pct: 0,
             is_plugged_in: false,
             is_charging: false,
+            prev_plugged_in: false,
             bypass_latch: false,
             drain_active: false,
+            drain_stop_pending: 0,
+            limit_dirty: false,
+            last_error: None,
+            last_apply_unix: 0,
         }
+    }
+
+    /// Controller fake that counts hardware calls; state tests assert that
+    /// config-only APIs never reach it.
+    struct CountingController {
+        apply_calls: AtomicU32,
+    }
+
+    impl CountingController {
+        fn new() -> Self {
+            Self {
+                apply_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl ChargeController for CountingController {
+        fn vendor_name(&self) -> &'static str {
+            "Fake"
+        }
+        fn model_name(&self) -> &str {
+            "TestModel"
+        }
+        fn capability_tier(&self) -> CapabilityTier {
+            CapabilityTier::FixedToggleWithHysteresis
+        }
+        fn apply_limit(&self, _target_percent: u8) -> Result<(), String> {
+            self.apply_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_charging_enabled(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn counting_state() -> (ServiceState, Arc<CountingController>) {
+        let controller = Arc::new(CountingController::new());
+        let mut s = test_state();
+        s.controller = controller.clone();
+        (s, controller)
+    }
+
+    #[test]
+    fn set_limit_config_marks_dirty_without_hardware() {
+        let (mut s, controller) = counting_state();
+        s.bypass_latch = true;
+        s.drain_active = true;
+
+        let _ = s.set_limit_config(90);
+
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
+        assert!(s.limit_dirty);
+        assert_eq!(s.config.active_limit, 90);
+        assert_eq!(s.config.previous_limit, 90);
+        assert!(!s.config.one_shot_active);
+        assert!(!s.bypass_latch);
+        assert!(!s.drain_active);
+        assert_eq!(s.drain_stop_pending, 1);
+    }
+
+    #[test]
+    fn set_limit_config_rejects_invalid_percent() {
+        let (mut s, controller) = counting_state();
+        assert!(s.set_limit_config(85).is_err());
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
+        assert!(!s.limit_dirty);
+        assert_eq!(s.config.active_limit, AppConfig::default().active_limit);
+    }
+
+    #[test]
+    fn set_one_shot_config_marks_dirty_without_hardware() {
+        let (mut s, controller) = counting_state();
+        s.bypass_latch = true;
+
+        let _ = s.set_one_shot_config(true);
+
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
+        assert!(s.limit_dirty);
+        assert_eq!(s.config.active_limit, 100);
+        assert!(s.config.one_shot_active);
+        assert!(!s.bypass_latch);
+    }
+
+    #[test]
+    fn one_shot_revert_returns_apply_limit_not_hardware_call() {
+        let (mut s, controller) = counting_state();
+        s.config.active_limit = 100;
+        s.config.previous_limit = 80;
+        s.config.one_shot_active = true;
+
+        let action = s.handle_power_update(100, true, true);
+
+        assert_eq!(action, Some(PowerAction::ApplyLimit(80)));
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.config.active_limit, 80);
+        assert!(!s.config.one_shot_active);
+        assert!(s.limit_dirty);
+    }
+
+    #[test]
+    fn new_marks_limit_dirty_without_touching_hardware() {
+        let (_initial, controller) = counting_state();
+        let s = ServiceState::new(controller.clone());
+        assert!(s.limit_dirty);
+        assert_eq!(controller.apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.last_apply_unix, 0);
+        assert_eq!(s.last_error, None);
     }
 
     #[test]
     fn set_limit_resets_bypass_latch() {
         let mut s = test_state();
         s.bypass_latch = true;
-        let _ = s.set_limit(90);
+        let _ = s.set_limit_config(90);
         assert!(!s.bypass_latch);
     }
 
@@ -282,7 +429,7 @@ mod tests {
     fn set_one_shot_full_resets_bypass_latch() {
         let mut s = test_state();
         s.bypass_latch = true;
-        let _ = s.set_one_shot_full(true);
+        let _ = s.set_one_shot_config(true);
         assert!(!s.bypass_latch);
     }
 
@@ -397,7 +544,7 @@ mod tests {
             Some(PowerAction::StartDrain)
         );
         assert!(s.drain_active);
-        let _ = s.set_one_shot_full(true);
+        let _ = s.set_one_shot_config(true);
         assert!(!s.drain_active);
     }
 
