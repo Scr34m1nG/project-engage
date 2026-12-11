@@ -1,6 +1,6 @@
 [package]
 name = "engage-ipc"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Project Engage - Shared IPC Protocol and Data Types"
 

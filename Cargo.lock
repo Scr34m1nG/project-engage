@@ -16,7 +16,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "engage-hal"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "windows",
  "winreg",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "engage-ipc"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "engage-service"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "engage-hal",
  "engage-ipc",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "engage-ui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "engage-ipc",
  "windows",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "engage-uninstaller"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "windows",
  "winreg",
