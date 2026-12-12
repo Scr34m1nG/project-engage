@@ -906,4 +906,17 @@ mod tests {
         assert!(!s.schedule_window_active);
         assert!(!s.schedule_manual_override);
     }
+
+    #[test]
+    fn acer_resume_charging_below_target_keeps_care_mode_enabled() {
+        // F-05: a SetCharging(true) action on Acer with target 80 must map to
+        // care mode ON in the HAL — resume-charging must never disable the 80%
+        // ceiling. (compute_action is pure; the WMI write itself is not tested.)
+        let mut s = test_state();
+        s.config.active_limit = 80;
+        s.update_power_fields(75, true, false); // 75%, plugged, not charging
+
+        assert_eq!(s.compute_action(), Some(PowerAction::SetCharging(true)));
+        assert!(engage_hal::vendors::acer::care_mode_for(true, 80));
+    }
 }

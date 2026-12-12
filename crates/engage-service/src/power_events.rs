@@ -104,25 +104,13 @@ unsafe fn schedule_tick() {
             let _ = s.save_config();
             s.record_event(format!("schedule applied {limit}%"));
         }
-        // Re-arm to the next event. A due-now event was consumed by this
-        // tick; arming to it again would fire every second for the rest of
-        // the minute, so skip to the one after it.
-        let next = schedule::next_event(weekday, minutes, &cfg);
-        let rearm = match next {
-            Some(n) if n.delta_minutes == 0 => {
-                let (wd, mins) = if minutes == 1439 {
-                    ((weekday + 1) % 7, 0u16)
-                } else {
-                    (weekday, minutes + 1)
-                };
-                schedule::next_event(wd, mins, &cfg)
-            }
-            other => other,
-        };
-        s.schedule_next_event_unix = rearm
-            .map(|n| unix + n.delta_minutes * 60)
-            .unwrap_or(0);
-        (decision.apply_limit.is_some(), rearm.map(|n| n.delta_minutes * 60_000))
+        // Re-arm to the next event (strictly after now). The status epoch
+        // and the one-shot timer share the exact event time — computed from
+        // local midnight, never now+delta — so the display cannot drift a
+        // minute early (M8e "NEXT 11:16") and the timer cannot fire early.
+        let next = schedule::next_event_unix(weekday, minutes, unix, &cfg);
+        s.schedule_next_event_unix = next.unwrap_or(0);
+        (decision.apply_limit.is_some(), next.map(|e| (e - unix) * 1000))
     };
 
     // One timer, always: kill first so unplug/replug/resume/rearm never

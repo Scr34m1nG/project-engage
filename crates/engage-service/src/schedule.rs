@@ -16,11 +16,14 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 pub const MINUTES_PER_DAY: u16 = 1440;
 const DAY_MASK_BITS: u8 = 0x7F;
 
-/// The next schedule event and how many minutes away it is.
+/// The next schedule event. `at_minutes` is the absolute event time in
+/// minutes since today's local midnight (day_offset * 1440 + minute of
+/// day); callers convert it to a unix epoch via local midnight — never
+/// `now + delta`, which mixed bases and drifted a minute early (M8e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextEvent {
     pub event: ScheduleEvent,
-    pub delta_minutes: u64,
+    pub at_minutes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,8 +74,10 @@ pub fn window_covers(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> bo
     }
 }
 
-/// The next start or end event and the minutes until it. Searches the next
-/// 8 days; an event due exactly now has delta 0 (fire on the next tick).
+/// The next start or end event, STRICTLY after the current minute (an event
+/// at the current minute is consumed by the tick that fires on it — the
+/// window transition itself is decided from `window_covers`, not from this
+/// list). Searches the next 8 days.
 pub fn next_event(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> Option<NextEvent> {
     if !cfg.enabled {
         return None;
@@ -83,7 +88,7 @@ pub fn next_event(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> Optio
         if day_enabled(cfg.days_mask, wd) {
             consider(
                 &mut best,
-                delta_from_now(d, minutes, cfg.start_minutes),
+                at_minutes_after(d, minutes, cfg.start_minutes),
                 ScheduleEvent::Start,
             );
         }
@@ -96,21 +101,21 @@ pub fn next_event(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> Optio
         if day_enabled(cfg.days_mask, end_owner) {
             consider(
                 &mut best,
-                delta_from_now(d, minutes, cfg.end_minutes),
+                at_minutes_after(d, minutes, cfg.end_minutes),
                 ScheduleEvent::End,
             );
         }
     }
-    best.map(|(delta_minutes, event)| NextEvent { event, delta_minutes })
+    best.map(|(at_minutes, event)| NextEvent { event, at_minutes })
 }
 
-fn delta_from_now(day_offset: u8, now_minutes: u16, event_minutes: u16) -> Option<u64> {
-    if day_offset == 0 && event_minutes < now_minutes {
+/// Absolute event minutes (day_offset * 1440 + minute of day), or None when
+/// the event is at or before the current minute on the current day.
+fn at_minutes_after(day_offset: u8, now_minutes: u16, event_minutes: u16) -> Option<u64> {
+    if day_offset == 0 && event_minutes <= now_minutes {
         return None;
     }
-    Some(
-        day_offset as u64 * MINUTES_PER_DAY as u64 + event_minutes as u64 - now_minutes as u64,
-    )
+    Some(day_offset as u64 * MINUTES_PER_DAY as u64 + event_minutes as u64)
 }
 
 fn consider(
@@ -118,9 +123,9 @@ fn consider(
     candidate: Option<u64>,
     event: ScheduleEvent,
 ) {
-    if let Some(delta) = candidate {
-        if best.map_or(true, |(d, _)| delta < d) {
-            *best = Some((delta, event));
+    if let Some(at) = candidate {
+        if best.map_or(true, |(d, _)| at < d) {
+            *best = Some((at, event));
         }
     }
 }
@@ -230,13 +235,25 @@ pub fn now_local() -> (u8, u16, u64) {
     }
 }
 
+/// The unix epoch of the next event, computed from the absolute event
+/// minutes and local midnight: `local_midnight + at_minutes * 60`. Exact
+/// (minute-aligned, :00 seconds) regardless of the current second.
+pub fn next_event_unix(
+    weekday_mon0: u8,
+    minutes: u16,
+    unix: u64,
+    cfg: &ScheduleConfig,
+) -> Option<u64> {
+    let next = next_event(weekday_mon0, minutes, cfg)?;
+    let local_midnight = (unix / 60) * 60 - minutes as u64 * 60;
+    Some(local_midnight + next.at_minutes * 60)
+}
+
 /// Unix time of the next event, or 0 when the schedule is off. Used for the
 /// IPC status and the initial timer arm.
 pub fn next_event_unix_now(cfg: &ScheduleConfig) -> u64 {
     let (weekday, minutes, unix) = now_local();
-    next_event(weekday, minutes, cfg)
-        .map(|n| unix + n.delta_minutes * 60)
-        .unwrap_or(0)
+    next_event_unix(weekday, minutes, unix, cfg).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -312,32 +329,66 @@ mod tests {
         // Monday 09:00, overnight 22:00->07:00 daily: next is tonight's start.
         let n = next_event(0, 540, &overnight()).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
-        assert_eq!(n.delta_minutes, 780);
+        assert_eq!(n.at_minutes, 1320);
     }
 
     #[test]
     fn next_event_overnight_end_in_the_morning() {
-        // Tuesday 02:00: the running overnight window ends at 07:00.
+        // Tuesday 02:00: the running overnight window (started Monday 22:00)
+        // ends TODAY at 07:00 — at_minutes is relative to today's midnight.
         let n = next_event(1, 120, &overnight()).unwrap();
         assert_eq!(n.event, ScheduleEvent::End);
-        assert_eq!(n.delta_minutes, 300);
+        assert_eq!(n.at_minutes, 420);
     }
 
     #[test]
     fn next_event_skips_disabled_days() {
         let mut cfg = overnight();
         cfg.days_mask = 0x04; // Wednesday only
-        // Monday 09:00 -> Wednesday 22:00 start = 2*1440 + 780 minutes.
+        // Monday 09:00 -> Wednesday 22:00 start.
         let n = next_event(0, 540, &cfg).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
-        assert_eq!(n.delta_minutes, 2 * 1440 + 780);
+        assert_eq!(n.at_minutes, 2 * 1440 + 1320);
     }
 
     #[test]
-    fn next_event_due_exactly_now_has_zero_delta() {
-        let n = next_event(0, 1320, &overnight()).unwrap();
+    fn next_event_is_strictly_after_now() {
+        let cfg = same_day(); // 10:00 -> 22:00
+        // At the start minute the start event is consumed; next is the end.
+        let n = next_event(0, 600, &cfg).unwrap();
+        assert_eq!(n.event, ScheduleEvent::End);
+        assert_eq!(n.at_minutes, 1320);
+        // After the end: the next day's start.
+        let n = next_event(0, 1320, &cfg).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
-        assert_eq!(n.delta_minutes, 0);
+        assert_eq!(n.at_minutes, 1440 + 600);
+    }
+
+    #[test]
+    fn next_event_unix_after_window_end_is_next_day_start_exactly() {
+        // M8e regression: window 11:17 -> 11:19; after it ended, the next
+        // event must be next day 11:17 — the exact minute-aligned event
+        // epoch, not a now+delta that drifts a minute early (11:16).
+        let cfg = ScheduleConfig {
+            enabled: true,
+            start_minutes: 677, // 11:17
+            end_minutes: 679,   // 11:19
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        };
+        // Monday 11:20:30 local; unix modeled so local midnight is epoch 0.
+        let unix = 680 * 60 + 30;
+        let event_epoch = next_event_unix(0, 680, unix, &cfg).unwrap();
+        assert_eq!(event_epoch, (1440 + 677) * 60);
+        assert_eq!(event_epoch % 60, 0, "event epochs are minute-aligned");
+    }
+
+    #[test]
+    fn next_event_unix_none_when_disabled() {
+        let mut off = overnight();
+        off.enabled = false;
+        assert_eq!(next_event_unix(0, 540, 1_000_000, &off), None);
     }
 
     #[test]

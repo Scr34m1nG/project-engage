@@ -75,8 +75,11 @@ impl ChargeController for AcerController {
 
     fn set_charging_enabled(&self, enabled: bool) -> Result<(), String> {
         self.charging_enabled.store(enabled, Ordering::SeqCst);
-        let enable_limit = !enabled;
-        self.set_health_mode(enable_limit)
+        // F-05: resuming charge at a sub-100 target must KEEP care mode on
+        // (the 80% EC ceiling); only an explicit full-charge target turns it
+        // off. Uses the last applied limit, not the transient enabled flag.
+        let limit = self.limit.load(Ordering::SeqCst);
+        self.set_health_mode(care_mode_for(enabled, limit))
     }
 
     fn supports_drain_to_threshold(&self) -> bool {
@@ -89,5 +92,30 @@ impl ChargeController for AcerController {
 
     fn stop_drain_to_threshold(&self) -> Result<(), String> {
         self.set_calibration(false)
+    }
+}
+
+/// Whether Acer care mode (the 80% EC ceiling) must be ON for a charging
+/// transition at the given target. F-05: resuming charge below an explicit
+/// 100% target must KEEP care mode on — only a full-charge target
+/// (one-shot / 100 limit) turns it off.
+pub fn care_mode_for(charging_enabled: bool, limit: u8) -> bool {
+    if !charging_enabled {
+        true
+    } else {
+        limit < 100
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::care_mode_for;
+
+    #[test]
+    fn care_mode_mapping_keeps_the_80_ceiling_except_explicit_full_charge() {
+        assert!(care_mode_for(false, 80), "hold/stop keeps care mode on");
+        assert!(care_mode_for(true, 80), "F-05: resume at the 80 ceiling keeps care mode on");
+        assert!(!care_mode_for(true, 100), "explicit full charge turns care mode off");
+        assert!(care_mode_for(false, 100), "stop keeps care mode on");
     }
 }

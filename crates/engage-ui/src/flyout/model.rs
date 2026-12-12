@@ -967,6 +967,21 @@ mod tests {
     }
 
     #[test]
+    fn next_event_epoch_renders_the_event_minute_local() {
+        // The service reports a minute-aligned next-event epoch (local
+        // midnight + 2117 min = next day 11:17). The UI must render 11:17
+        // for any whole-hour offset — the M8e "NEXT 11:16" bug was a
+        // service-side epoch drift, not a formatting bug.
+        let base = 1_800_000_000 - (1_800_000_000 % 86_400); // midnight-aligned
+        let epoch = base + 2117 * 60;
+        assert_eq!(format_clock(epoch, 0), "11:17");
+        assert_eq!(format_clock(epoch, 3_600), "12:17");
+        assert_eq!(format_clock(epoch, -3_600), "10:17");
+        // Sub-minute seconds never shift the rendered minute.
+        assert_eq!(format_clock(epoch + 30, 0), "11:17");
+    }
+
+    #[test]
     fn validate_accepts_overnight_window() {
         let draft = ScheduleDraft {
             enabled: true,

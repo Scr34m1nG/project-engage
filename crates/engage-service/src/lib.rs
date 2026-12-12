@@ -54,6 +54,20 @@ pub const SERVICE_DISPLAY_NAME: &str = "Project Engage Charge Limiter Service";
 /// fallback for a stop whose WM_QUIT post failed.
 static ENGINE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Rotate an oversized log to `<name>.1` (overwriting the old backup; max
+/// one backup) before appending. Bounded growth, no new crate.
+const LOG_ROTATE_BYTES: u64 = 1_048_576; // 1 MB
+
+fn rotate_log_if_oversized(log: &Path, max_bytes: u64) {
+    let oversized = std::fs::metadata(log).map_or(false, |m| m.len() > max_bytes);
+    if !oversized {
+        return;
+    }
+    let backup = log.with_extension("log.1");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(log, &backup);
+}
+
 /// Appends a hardware failure line to C:\ProgramData\ProjectEngage\service.log.
 /// I/O errors are ignored: logging must never break the service.
 pub fn log_hardware_error(operation: &str, error: &str) {
@@ -61,6 +75,7 @@ pub fn log_hardware_error(operation: &str, error: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let path = diagnostics::service_log_path();
+    rotate_log_if_oversized(&path, LOG_ROTATE_BYTES);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -481,7 +496,7 @@ pub fn service_bin_path(service_exe: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{failure_actions_spec, service_bin_path};
+    use super::{failure_actions_spec, rotate_log_if_oversized, service_bin_path, LOG_ROTATE_BYTES};
     use std::path::Path;
 
     #[test]
@@ -505,5 +520,28 @@ mod tests {
         let (reset_period, actions) = failure_actions_spec();
         assert_eq!(reset_period, 86_400);
         assert_eq!(actions, vec![(1, 5_000), (1, 10_000), (1, 30_000)]);
+    }
+
+    #[test]
+    fn rotate_log_if_oversized_renames_to_dot_one_once() {
+        let dir = std::env::temp_dir().join(format!("engage-service-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("service.log");
+        let backup = dir.join("service.log.1");
+
+        // Under the limit: no-op.
+        std::fs::write(&log, vec![b'x'; 1024]).unwrap();
+        rotate_log_if_oversized(&log, LOG_ROTATE_BYTES);
+        assert!(log.exists());
+        assert!(!backup.exists());
+
+        // Over the limit: renamed to .1 (old .1 overwritten), one backup max.
+        std::fs::write(&log, vec![b'y'; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&backup, b"stale").unwrap();
+        rotate_log_if_oversized(&log, LOG_ROTATE_BYTES);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&backup).unwrap().len(), 2 * 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

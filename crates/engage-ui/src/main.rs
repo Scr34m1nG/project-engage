@@ -64,9 +64,24 @@ const SECOND_INSTANCE_RETRY_MS: u64 = 40;
 static mut APP_INSTANCE: windows::Win32::Foundation::HMODULE =
     windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
 
+/// Rotate an oversized log to `<name>.1` (overwriting the old backup; max
+/// one backup) before appending. Bounded growth, no new crate.
+const LOG_ROTATE_BYTES: u64 = 1_048_576; // 1 MB
+
+fn rotate_log_if_oversized(log: &Path, max_bytes: u64) {
+    let oversized = std::fs::metadata(log).map_or(false, |m| m.len() > max_bytes);
+    if !oversized {
+        return;
+    }
+    let backup = log.with_extension("log.1");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(log, &backup);
+}
+
 fn log_debug(msg: &str) {
     use std::io::Write;
     let temp_log = std::env::temp_dir().join("project_engage_ui.log");
+    rotate_log_if_oversized(&temp_log, LOG_ROTATE_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -650,5 +665,28 @@ mod tests {
             REPAIR_TASK_MISSING_MESSAGE,
             "Repair task missing; reinstall Project Engage."
         );
+    }
+
+    #[test]
+    fn rotate_log_if_oversized_renames_to_dot_one_once() {
+        let dir = std::env::temp_dir().join(format!("engage-ui-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("project_engage_ui.log");
+        let backup = dir.join("project_engage_ui.log.1");
+
+        // Under the limit: no-op.
+        std::fs::write(&log, vec![b'x'; 1024]).unwrap();
+        rotate_log_if_oversized(&log, LOG_ROTATE_BYTES);
+        assert!(log.exists());
+        assert!(!backup.exists());
+
+        // Over the limit: renamed to .1, old .1 overwritten, one backup max.
+        std::fs::write(&log, vec![b'y'; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&backup, b"stale").unwrap();
+        rotate_log_if_oversized(&log, LOG_ROTATE_BYTES);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&backup).unwrap().len(), 2 * 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

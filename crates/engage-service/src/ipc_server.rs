@@ -282,9 +282,8 @@ impl IpcServer {
             s.schedule_window_active = false;
             s.schedule_manual_override = false;
             let (weekday, minutes, unix) = schedule::now_local();
-            s.schedule_next_event_unix = schedule::next_event(weekday, minutes, &config)
-                .map(|n| unix + n.delta_minutes * 60)
-                .unwrap_or(0);
+            s.schedule_next_event_unix =
+                schedule::next_event_unix(weekday, minutes, unix, &config).unwrap_or(0);
             s.record_event("schedule updated".to_string());
             match s.save_config() {
                 Ok(()) => (true, "Schedule saved".to_string()),
