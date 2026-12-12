@@ -69,7 +69,7 @@ function Assert-Step {
     }
     else {
         Write-Host "FAIL: $Name - $Detail" -ForegroundColor Red
-        $failures.Add("$Name: $Detail")
+        $failures.Add("${Name}: $Detail")
     }
 }
 
@@ -111,10 +111,10 @@ public static class TokenQuery {
         if (!OpenProcessToken(handle, 0x0008 /* TOKEN_QUERY */, out token)) return -1;
         try {
             uint ret = 0;
-            GetTokenInformation(token, 18 /* TokenElevation */, IntPtr.Zero, 0, out ret);
+            GetTokenInformation(token, 20 /* TokenElevation */, IntPtr.Zero, 0, out ret);
             IntPtr buf = Marshal.AllocHGlobal((int)ret);
             try {
-                if (!GetTokenInformation(token, 18, buf, ret, out ret)) return -1;
+                if (!GetTokenInformation(token, 20, buf, ret, out ret)) return -1;
                 return Marshal.ReadInt32(buf);
             } finally { Marshal.FreeHGlobal(buf); }
         } finally { CloseHandle(token); }
@@ -211,7 +211,8 @@ $hadConfig = [bool]$preState.configJson
 Write-Host "`n[1] Running installer (approving one UAC is expected here)"
 $consentBefore = Get-ConsentCount
 $installSw = [System.Diagnostics.Stopwatch]::StartNew()
-Start-Process -FilePath $InstallerPath -Verb RunAs -Wait -ErrorAction Stop
+$installerProc = Start-Process -FilePath $InstallerPath -Verb RunAs -PassThru -ErrorAction Stop
+$null = $installerProc.WaitForExit(600000)
 $installSw.Stop()
 Write-Host "  installer finished in $([math]::Round($installSw.Elapsed.TotalSeconds, 1)) s"
 
@@ -229,15 +230,15 @@ if ($task.Exists) {
     Write-Host "    action: $($task.Execute) $($task.Arguments)"
     Write-Host "    run level: $($task.RunLevel); logon: $($task.LogonType)"
     Assert-Step 'repair task fixed action' (
-        $task.Execute -eq (Join-Path $InstallDir 'ProjectEngage.exe') -and $task.Arguments -eq '--repair'
+        $task.Execute.Trim('"') -eq (Join-Path $InstallDir 'ProjectEngage.exe') -and $task.Arguments -eq '--repair'
     ) "action='$($task.Execute) $($task.Arguments)'"
     Assert-Step 'repair task highest + interactive' (
         $task.RunLevel -eq 'Highest' -and $task.LogonType -eq 'Interactive'
     ) "runLevel=$($task.RunLevel) logon=$($task.LogonType)"
 }
 
-$runValue = $(if (Test-Path $RunKey) { (Get-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction SilentlyContinue).$RunValue } else { $null })
-Assert-Step 'HKCU Run autostart' ($runValue -eq "`"$InstallDir\ProjectEngage.exe`"") "got '$runValue'"
+$runData = $(if (Test-Path $RunKey) { (Get-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction SilentlyContinue).$RunValue } else { $null })
+Assert-Step 'HKCU Run autostart' ($runData -eq "`"$InstallDir\ProjectEngage.exe`"") "got '$runData'"
 
 $arp = Get-ItemProperty -Path $ArpKey -ErrorAction SilentlyContinue
 Assert-Step 'ARP DisplayVersion 2.0.0' ($arp.DisplayVersion -eq '2.0.0') "got '$($arp.DisplayVersion)'"
@@ -254,23 +255,49 @@ if ($hadConfig) {
 
 # ---------------------------------------------------------------- 3. silent UI launch
 Write-Host "`n[3] Launching installed UI (non-elevated, silent)"
-$ui = Start-Process -FilePath (Join-Path $InstallDir 'ProjectEngage.exe') -PassThru
-Start-Sleep -Milliseconds 1500
-$consoleHits = Sample-ConsoleChildren -RootPid $ui.Id -Seconds 4
-Assert-Step 'UI has zero console children' ($consoleHits.Count -eq 0) "hits: $($consoleHits -join ', ')"
-$uiElevation = Get-ProcessElevation -ProcessId $ui.Id
-Assert-Step 'UI token not elevated' ($uiElevation -eq $false) "elevated=$uiElevation"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class FindWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr FindWindowW(string cls, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 }
 '@ -ErrorAction SilentlyContinue
-$trayHwnd = [FindWindow]::FindWindowW('EngageTrayWindowClass', $null)
+
+# The installer already launches the tray UI. Only start a UI if none exists;
+# a second instance just signals the first and exits (single-instance mutex).
+$trayHwnd = [IntPtr]::Zero
+for ($i = 0; $i -lt 20 -and $trayHwnd -eq [IntPtr]::Zero; $i++) {
+    $trayHwnd = [FindWindow]::FindWindowW('EngageTrayWindowClass', $null)
+    if ($trayHwnd -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 250 }
+}
+if ($trayHwnd -eq [IntPtr]::Zero) {
+    $launchedUi = Start-Process -FilePath (Join-Path $InstallDir 'ProjectEngage.exe') -PassThru
+    for ($i = 0; $i -lt 20 -and $trayHwnd -eq [IntPtr]::Zero; $i++) {
+        Start-Sleep -Milliseconds 250
+        $trayHwnd = [FindWindow]::FindWindowW('EngageTrayWindowClass', $null)
+    }
+}
 Assert-Step 'UI tray window present' ($trayHwnd -ne [IntPtr]::Zero) 'EngageTrayWindowClass not found'
-Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue
+
+$ui = $null
+if ($trayHwnd -ne [IntPtr]::Zero) {
+    $uiPid = [uint32]0
+    [void][FindWindow]::GetWindowThreadProcessId($trayHwnd, [ref]$uiPid)
+    $ui = Get-Process -Id $uiPid -ErrorAction SilentlyContinue
+}
+if ($null -eq $ui) {
+    $ui = Get-Process -Name 'ProjectEngage' -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+if ($null -ne $ui) {
+    $consoleHits = Sample-ConsoleChildren -RootPid $ui.Id -Seconds 4
+    Assert-Step 'UI has zero console children' ($consoleHits.Count -eq 0) "hits: $($consoleHits -join ', ')"
+    $uiElevation = Get-ProcessElevation -ProcessId $ui.Id
+    Assert-Step 'UI token not elevated' ($uiElevation -eq $false) "elevated=$uiElevation"
+    Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue
+}
 
 # ---------------------------------------------------------------- 4. repair without UAC
 Write-Host "`n[4] Stop service (AC-4: <= 5 s), then silent repair (no UAC)"
@@ -291,7 +318,8 @@ Assert-Step 'repair showed no UAC (no consent.exe)' ($consentAfterRepair -eq $co
 # ---------------------------------------------------------------- 5. uninstall
 if (-not $SkipUninstall) {
     Write-Host "`n[5] Running uninstaller (answer: Yes; settings: keep)"
-    Start-Process -FilePath $UninstallerPath -Verb RunAs -Wait -ErrorAction Stop
+    $uninstallerProc = Start-Process -FilePath $UninstallerPath -Verb RunAs -PassThru -ErrorAction Stop
+    $null = $uninstallerProc.WaitForExit(600000)
 
     Write-Host "`n[6] Verifying uninstall cleanup"
     Assert-Step 'service removed' ((Get-ServiceState) -eq 'ABSENT') "state=$((Get-ServiceState))"
