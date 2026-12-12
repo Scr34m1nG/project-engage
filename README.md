@@ -68,8 +68,9 @@ Design capacity, full-charge capacity, and cycle count are read from the
 standard ACPI WMI classes (`BatteryStaticData`, `BatteryFullChargedCapacity`,
 `BatteryCycleCount`) on a 60 s background cache — never on the status path.
 On the reference Acer these report through the service's WMI COM query
-(DesignedCapacity 57,488 mWh, FullChargedCapacity 41,780 mWh, CycleCount 0 →
-health 72%); PowerShell's CIM cmdlet may fail where the COM query succeeds.
+(DesignedCapacity 57,488 mWh, CycleCount 0; FullChargedCapacity moves with
+charge and calibration — 41.8–48.9 Wh and 72–85% observed); PowerShell's CIM
+cmdlet may fail where the COM query succeeds.
 Firmware that omits a value shows `Not reported by firmware` — nothing is
 fabricated.
 
@@ -106,7 +107,8 @@ Run `Uninstall.exe` (admin) and confirm. It removes the service, the repair
 task, the legacy task, the HKCU Run entry, the Startup shortcut, the ARP
 entry, and the install directory. `Uninstall.exe` deletes itself at the next
 reboot if it was still running. Settings are kept by default; the uninstaller
-asks once whether to remove `C:\ProgramData\ProjectEngage`.
+asks once whether to remove `C:\ProgramData\ProjectEngage` — answering **Yes**
+to “Also remove settings?” deletes the config and the v1 backup.
 
 ## Configuration
 
@@ -120,8 +122,17 @@ during write cannot truncate the active config.
 cargo test --workspace                                   # unit tests
 pwsh -File tools\verify-silent-launch.ps1 -StaticCheck   # no Command::new outside platform/spawn.rs
 pwsh -File tools\verify-silent-launch.ps1 -Exe .\target\release\engage-ui.exe -Seconds 4 -ExpectNoConsole -RequireWindow -WindowClass EngageCyberFlyoutClass -StopAfter
-pwsh -File tools\verify-install.ps1                      # M8: full install E2E (run with user confirmation)
+pwsh -File tools\verify-install.ps1                      # M8: interactive install/stop/repair/uninstall E2E (-SkipUninstall to stop after repair)
 ```
+
+`verify-install.ps1` is interactive: it needs the installer, `sc stop`, and
+the uninstaller UAC prompts plus the uninstaller dialogs, and it uninstalls at
+the end unless `-SkipUninstall` is used.
+
+## Verification
+
+v2.0 release verification (static tests, TLC, AC matrix, deferred items):
+[`docs/verification-v2.md`](docs/verification-v2.md).
 
 Reference: `spec/Schedule.tla` models the charge schedule state machine
 (TLC-checked before the schedule code shipped).
