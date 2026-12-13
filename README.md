@@ -44,12 +44,20 @@ trigger in `platform/spawn.rs`).
 ## Hardware support
 
 - Acer (Nitro AN515-45, reference): the EC enforces an **80% ceiling** through
-  Battery Care Mode. The UI offers `80% ceiling` and `100% top-up` only; a
-  legacy 70/90 config displays `Hardware caps at 80%`.
-- ThinkPad / ASUS / MSI: native variable limits where the EC supports them,
-  with read-back of the effective value.
-- Dell, HP, Huawei, Xiaomi: experimental behind a flag; never reported as
-  supported without a hardware test.
+  Battery Care Mode. The flyout shows two fixed choices, `80% CEILING` and
+  `100% TOP-UP`, and no slider. A legacy 70/90 request is accepted, applied at
+  the 80% cap, and shown as `80% (HARDWARE CAP)` in the grid.
+- ThinkPad / ASUS / MSI: native variable limits where the EC supports them.
+  These render a slider over the service's `min_limit`–`max_limit` grid
+  (50–100 step 5 in the shipped mappings). There is **no firmware read-back**
+  (`hardware_limit` is null on every shipped controller): the flyout shows the
+  requested value on the slider and the effective value in the status, with
+  `HARDWARE SNAPS TO n%` when they differ. It never claims a read-back.
+- Dell, HP, Huawei, Xiaomi: experimental behind the tray item
+  `Experimental vendors (restart)`; detection and a read-only probe only, all
+  hardware writes are refused, and they are never reported as supported. The
+  flag is persisted by the service and takes effect on the next **service
+  restart**.
 
 ## Daily schedule
 
@@ -71,8 +79,8 @@ On the reference Acer these report through the service's WMI COM query
 (DesignedCapacity 57,488 mWh, CycleCount 0; FullChargedCapacity moves with
 charge and calibration — 41.8–48.9 Wh and 72–85% observed); PowerShell's CIM
 cmdlet may fail where the COM query succeeds.
-Firmware that omits a value shows `Not reported by firmware` — nothing is
-fabricated.
+Firmware that omits a value shows `NOT REPORTED` for health and `—` for the raw
+value — nothing is fabricated.
 
 ## Build
 
@@ -123,11 +131,18 @@ cargo test --workspace                                   # unit tests
 pwsh -File tools\verify-silent-launch.ps1 -StaticCheck   # no Command::new outside platform/spawn.rs
 pwsh -File tools\verify-silent-launch.ps1 -Exe .\target\release\engage-ui.exe -Seconds 4 -ExpectNoConsole -RequireWindow -WindowClass EngageCyberFlyoutClass -StopAfter
 pwsh -File tools\verify-install.ps1                      # M8: interactive install/stop/repair/uninstall E2E (-SkipUninstall to stop after repair)
+pwsh -File tools\ipc-probe.ps1 -Command status           # non-elevated named-pipe probe (no UI needed)
 ```
 
 `verify-install.ps1` is interactive: it needs the installer, `sc stop`, and
 the uninstaller UAC prompts plus the uninstaller dialogs, and it uninstalls at
 the end unless `-SkipUninstall` is used.
+
+`ipc-probe.ps1` (PowerShell 7) talks to the service over the named pipe as the
+invoking user and needs no elevation. Verbs: `status`, `set-limit <n>`,
+`one-shot <on|off>`, `schedule-set <start HH:mm> <end HH:mm> <target> <restore>`,
+`schedule-disable`, `diagnostics`, `experimental <on|off>`. Read-only verbs
+retry; mutations are sent once and the tool says so if no reply arrives.
 
 ## Verification
 

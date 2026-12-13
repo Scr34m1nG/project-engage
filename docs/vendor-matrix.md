@@ -39,6 +39,7 @@ probe only — every hardware write is refused), `Simulated` (Mock fallback).
   `experimental vendor: write path not verified`. There are no unverified
   BIOS/EC writes. `supports_custom_limit()` is false and `read_limit()` is
   `None` for all four.
-- **UI rendering.** The `Experimental` tier is already rendered by the
-  existing flyout as `LIMIT NOT SUPPORTED: EXPERIMENTAL`; no new IPC field or
-  UI control was added for it (M9d scope).
+- **UI rendering.** The flyout renders an `Experimental` controller with chip
+  and `CAPABILITY` `EXPERIMENTAL`, `LIMIT` `NOT ENFORCED`, the note
+  `EXPERIMENTAL VENDOR — NOT VERIFIED`, hero `PROTECTION UNAVAILABLE`, and no
+  limit control or one-shot. No new IPC field was added for it (M9d scope).
