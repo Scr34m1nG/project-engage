@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL, LocalFree,
+    INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -35,6 +38,12 @@ const PIPE_SECURITY_DESCRIPTOR_SDDL: &str =
 
 /// How long an IPC thread waits for the executor to confirm a hardware apply.
 const HARDWARE_WAIT: Duration = Duration::from_secs(2);
+
+/// A failed `ConnectNamedPipe` that still leaves a client attached to the
+/// instance: 535 is the create/connect race, 232 is connect-then-close.
+fn connect_error_is_connected(code: u32) -> bool {
+    code == ERROR_PIPE_CONNECTED.0 || code == ERROR_NO_DATA.0
+}
 
 pub struct IpcServer {
     running: Arc<AtomicBool>,
@@ -125,8 +134,12 @@ impl IpcServer {
                     // Wait for client to connect
                     let connected = ConnectNamedPipe(pipe, None);
                     if connected.is_err() {
-                        let _ = CloseHandle(pipe);
-                        continue;
+                        // ConnectNamedPipe can "fail" with ERROR_PIPE_CONNECTED (535) when the client connected between CreateNamedPipeW and this call — that race is a success.
+                        let code = GetLastError();
+                        if !connect_error_is_connected(code.0) {
+                            let _ = CloseHandle(pipe);
+                            continue;
+                        }
                     }
 
                     // One thread per connection: a client that connects and never writes
@@ -616,6 +629,16 @@ mod tests {
             PIPE_SECURITY_DESCRIPTOR_SDDL,
             r"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)"
         );
+    }
+
+    #[test]
+    fn connect_error_is_connected_accepts_only_the_pipe_race_codes() {
+        assert!(super::connect_error_is_connected(535)); // ERROR_PIPE_CONNECTED
+        assert!(super::connect_error_is_connected(232)); // ERROR_NO_DATA
+        assert!(!super::connect_error_is_connected(5)); // ERROR_ACCESS_DENIED
+        assert!(!super::connect_error_is_connected(0)); // ERROR_SUCCESS
+        assert!(!super::connect_error_is_connected(109)); // ERROR_BROKEN_PIPE
+        assert!(!super::connect_error_is_connected(87)); // ERROR_INVALID_PARAMETER
     }
 
     #[test]
