@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -41,6 +41,7 @@ static DIAGNOSTICS_PENDING: AtomicBool = AtomicBool::new(false);
 static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PAINT_LOG: OnceLock<bool> = OnceLock::new();
 
 /// Starts the worker once. Safe to call after the tray window exists.
 pub fn start(tray: HWND) {
@@ -196,6 +197,21 @@ fn sample() {
     }
 
     post(WM_APP_STATUS);
+    log_paint_max();
+}
+
+/// AC-3 / NFR-3 evidence, off unless `PROJECTENGAGE_PAINT_LOG` is set. Reads
+/// the env once; the flyout only ever writes the atomic.
+fn log_paint_max() {
+    let enabled = *PAINT_LOG
+        .get_or_init(|| std::env::var_os("PROJECTENGAGE_PAINT_LOG").is_some());
+    if !enabled {
+        return;
+    }
+    let max = crate::flyout::PAINT_MAX_US.swap(0, Ordering::Relaxed);
+    if max > 0 {
+        crate::log_debug(&format!("paint max {max} us"));
+    }
 }
 
 fn store_status(response: IpcResponse) {

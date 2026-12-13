@@ -93,6 +93,10 @@ static CONTROLS: AtomicPtr<Controls> = AtomicPtr::new(ptr::null_mut());
 static CLOSED_BY_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static REPAIR_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Longest paint since the sampler last read it (microseconds). Written by
+/// WM_PAINT only; the sampler thread logs it when `PROJECTENGAGE_PAINT_LOG`
+/// is set (AC-3 / NFR-3).
+pub static PAINT_MAX_US: AtomicU64 = AtomicU64::new(0);
 static HEADER: Mutex<Option<HeaderState>> = Mutex::new(None);
 /// Trackbar grid and the position it last showed, so a scroll only submits a
 /// value that differs and a programmatic move never re-submits.
@@ -1345,10 +1349,14 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            let started = std::time::Instant::now();
             let mut ps = Default::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             paint_sheet(hdc, hwnd);
             let _ = EndPaint(hwnd, &ps);
+            // Atomic only: no I/O, logging, or allocation inside a paint.
+            let us = started.elapsed().as_micros() as u64;
+            PAINT_MAX_US.fetch_max(us, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
