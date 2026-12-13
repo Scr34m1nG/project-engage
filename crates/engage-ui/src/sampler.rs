@@ -68,6 +68,12 @@ pub fn set_one_shot(enabled: bool) {
     submit(IpcRequest::SetOneShotFull { enabled });
 }
 
+/// Q-10: persists the experimental vendor gate. The service only re-detects on
+/// restart, so the menu item says so.
+pub fn set_experimental_vendors(enabled: bool) {
+    submit(IpcRequest::SetExperimentalVendors { enabled });
+}
+
 /// Saves the daily schedule off the UI thread; validation happens in the dialog.
 pub fn save_schedule(config: ScheduleConfig) {
     submit(IpcRequest::SetSchedule { config });

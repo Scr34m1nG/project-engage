@@ -56,6 +56,8 @@ const ID_TRAY_EXIT_UI: usize = 2007;
 const ID_TRAY_REPAIR_SERVICE: usize = 2008;
 const ID_TRAY_SHOW_LIVE: usize = 2009;
 const ID_TRAY_SAVE_DIAGNOSTICS: usize = 2010;
+const ID_TRAY_LIMIT_100: usize = 2011;
+const ID_TRAY_EXPERIMENTAL: usize = 2012;
 
 /// Bounds the second-instance window search to 400 ms, under the 500 ms budget.
 const SECOND_INSTANCE_ATTEMPTS: u32 = 10;
@@ -463,27 +465,42 @@ unsafe fn add_menu_separator(menu: HMENU) {
 }
 
 unsafe fn append_limit_items(menu: HMENU, status: &engage_ipc::IpcResponse) {
+    let effective = model::effective_limit(status);
     match model::limit_capability(&status.capability) {
         model::LimitCapability::Variable => {
             for (id, percent) in [
                 (ID_TRAY_LIMIT_70, 70),
                 (ID_TRAY_LIMIT_80, 80),
                 (ID_TRAY_LIMIT_90, 90),
+                (ID_TRAY_LIMIT_100, 100),
             ] {
                 let checked = status.active_limit == percent && !status.one_shot_active;
                 let label = match percent {
                     70 => w!("Limit 70%"),
                     80 => w!("Limit 80%"),
-                    _ => w!("Limit 90%"),
+                    90 => w!("Limit 90%"),
+                    _ => w!("Limit 100%"),
                 };
                 add_menu_item(menu, id, label, checked);
             }
         }
         model::LimitCapability::Fixed => {
-            let checked = status.active_limit == 80 && !status.one_shot_active;
-            add_menu_item(menu, ID_TRAY_LIMIT_80, w!("Hold at 80%"), checked);
+            // FR-4: the two presets, checked against what the hardware holds.
+            let idle = !status.one_shot_active;
+            add_menu_item(
+                menu,
+                ID_TRAY_LIMIT_80,
+                w!("Hold at 80%"),
+                idle && effective == 80,
+            );
+            add_menu_item(
+                menu,
+                ID_TRAY_LIMIT_100,
+                w!("Full charge (100%)"),
+                idle && effective >= 100,
+            );
         }
-        model::LimitCapability::Unsupported => {}
+        model::LimitCapability::Experimental | model::LimitCapability::Unsupported => {}
     }
 }
 
@@ -524,7 +541,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
         }
         Some(status) => {
             append_limit_items(menu, status);
-            if model::limit_capability(&status.capability) != model::LimitCapability::Unsupported {
+            if matches!(
+                model::limit_capability(&status.capability),
+                model::LimitCapability::Variable | model::LimitCapability::Fixed
+            ) {
                 add_menu_separator(menu);
                 add_menu_item(
                     menu,
@@ -547,6 +567,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 sampler::telemetry_enabled(),
             );
             add_menu_item(menu, ID_TRAY_SAVE_DIAGNOSTICS, w!("Save diagnostics"), false);
+            // Q-10: available for every controller, including Unsupported.
+            add_menu_item(
+                menu,
+                ID_TRAY_EXPERIMENTAL,
+                w!("Experimental vendors (restart)"),
+                status.experimental_vendors,
+            );
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
             add_menu_separator(menu);
@@ -601,6 +628,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 ID_TRAY_LIMIT_70 => sampler::set_limit(70),
                 ID_TRAY_LIMIT_80 => sampler::set_limit(80),
                 ID_TRAY_LIMIT_90 => sampler::set_limit(90),
+                ID_TRAY_LIMIT_100 => sampler::set_limit(100),
+                ID_TRAY_EXPERIMENTAL => {
+                    if let Some(status) = sampler::cached_status() {
+                        sampler::set_experimental_vendors(!status.experimental_vendors);
+                    }
+                }
                 ID_TRAY_ONE_SHOT => {
                     if let Some(status) = sampler::cached_status() {
                         sampler::set_one_shot(!status.one_shot_active);

@@ -27,14 +27,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
-    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, TIME_ZONE_ID_DAYLIGHT,
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT, TIME_ZONE_ID_DAYLIGHT,
 };
 use windows::Win32::System::Time::{
     GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED,
+    InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBS_AUTOTICKS, TBS_HORZ,
+    TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, BST_CHECKED,
+    BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -47,23 +49,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTORADIOBUTTON, BS_OWNERDRAW, HMENU, IDC_ARROW, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_HSCROLL, WM_KEYDOWN, WM_PAINT, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("EngageCyberFlyoutClass");
 const WINDOW_TITLE: PCWSTR = w!("Project Engage");
+const TRACKBAR_CLASS: PCWSTR = w!("msctls_trackbar32");
 const REPAIR_LABEL: &str = "REPAIR";
 
-const ID_LIMIT_70: usize = 1001;
 const ID_LIMIT_80: usize = 1002;
-const ID_LIMIT_90: usize = 1003;
+const ID_LIMIT_100: usize = 1003;
 const ID_ONE_SHOT: usize = 1004;
 const ID_AUTOSTART: usize = 1005;
 const ID_REPAIR: usize = 1006;
 const ID_SET_SCHEDULE: usize = 1007;
+const ID_LIMIT_SLIDER: usize = 1008;
 const IDCANCEL: usize = 2;
+
+/// `TBM_GETPOS` is `WM_USER` in commctrl.h; windows 0.58 omits the alias.
+const TBM_GETPOS: u32 = WM_USER;
 
 const DEFAULT_CHARSET: u32 = 1;
 const CLEARTYPE_QUALITY: u32 = 5;
@@ -88,6 +94,12 @@ static CLOSED_BY_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static REPAIR_VISIBLE: AtomicBool = AtomicBool::new(false);
 static HEADER: Mutex<Option<HeaderState>> = Mutex::new(None);
+/// Trackbar grid and the position it last showed, so a scroll only submits a
+/// value that differs and a programmatic move never re-submits.
+static SLIDER_MIN: AtomicU64 = AtomicU64::new(0);
+static SLIDER_MAX: AtomicU64 = AtomicU64::new(0);
+static SLIDER_STEP: AtomicU64 = AtomicU64::new(0);
+static SLIDER_POS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq)]
 struct HeaderState {
@@ -138,7 +150,9 @@ struct Controls {
     schedule: HWND,
     info: HWND,
     note: HWND,
-    radios: [HWND; 3],
+    radios: [HWND; 2],
+    slider: HWND,
+    slider_value: HWND,
     one_shot: HWND,
     autostart: HWND,
     repair: HWND,
@@ -240,9 +254,9 @@ impl Controls {
             &layout.schedule_button,
         );
 
-        let limit_labels = [w!("70%"), w!("80%"), w!("90%")];
-        let limit_ids = [ID_LIMIT_70, ID_LIMIT_80, ID_LIMIT_90];
-        let mut radios = [HWND::default(); 3];
+        let limit_labels = [w!("80% CEILING"), w!("100% TOP-UP")];
+        let limit_ids = [ID_LIMIT_80, ID_LIMIT_100];
+        let mut radios = [HWND::default(); 2];
         for (i, radio) in radios.iter_mut().enumerate() {
             let mut style =
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
@@ -259,6 +273,32 @@ impl Controls {
                 &layout.radios[i],
             );
         }
+
+        // Native trackbar: FR-4 custom thresholds. Ticks mark the step grid so
+        // the thumb shows what the service will accept.
+        let slider = child(
+            parent,
+            instance,
+            TRACKBAR_CLASS,
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
+            ID_LIMIT_SLIDER,
+            &layout.slider,
+        );
+        let slider_value = child(
+            parent,
+            instance,
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WINDOW_STYLE(SS_RIGHT.0 | SS_NOPREFIX.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0),
+            0,
+            &layout.slider_value,
+        );
 
         let one_shot = child(
             parent,
@@ -303,6 +343,8 @@ impl Controls {
             info,
             note,
             radios,
+            slider,
+            slider_value,
             one_shot,
             autostart,
             repair,
@@ -367,6 +409,7 @@ unsafe fn create_window() {
         Err(_) => return,
     };
     HIGH_CONTRAST.store(high_contrast_on(), Ordering::SeqCst);
+    init_common_controls();
 
     let class = WNDCLASSW {
         lpfnWndProc: Some(flyout_wnd_proc),
@@ -498,12 +541,19 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
     for (i, radio) in controls.radios.iter().enumerate() {
         set_visible(*radio, radios);
         if radios {
-            set_checked(*radio, vm.checked_limit == Some(model::RADIO_LIMITS[i]));
+            set_checked(*radio, vm.checked_limit == Some(model::FIXED_LIMITS[i]));
             let _ = EnableWindow(*radio, vm.limit_enabled);
         }
     }
 
-    let note = vm.limit_kind == model::LimitKind::Static;
+    let slider = vm.limit_kind == model::LimitKind::Slider;
+    set_visible(controls.slider, slider);
+    set_visible(controls.slider_value, slider);
+    if slider {
+        apply_slider(controls, vm);
+    }
+
+    let note = !vm.limit_note.is_empty();
     set_text(controls.note, &vm.limit_note);
     set_visible(controls.note, note);
 
@@ -537,6 +587,67 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
     }
 }
 
+/// Pushes the model's step grid into the trackbar. While an action is pending
+/// the thumb keeps the user's position instead of snapping back to the last
+/// sample. The four grid messages are sent only when the grid changes: the
+/// sampler refreshes at ~1 Hz and the range is constant in practice.
+unsafe fn apply_slider(controls: &Controls, vm: &model::ViewModel) {
+    let grid = (vm.slider_min as u64, vm.slider_max as u64, vm.slider_step as u64);
+    let stored = (
+        SLIDER_MIN.load(Ordering::SeqCst),
+        SLIDER_MAX.load(Ordering::SeqCst),
+        SLIDER_STEP.load(Ordering::SeqCst),
+    );
+    SLIDER_MIN.store(grid.0, Ordering::SeqCst);
+    SLIDER_MAX.store(grid.1, Ordering::SeqCst);
+    SLIDER_STEP.store(grid.2, Ordering::SeqCst);
+
+    if stored != grid {
+        let step = WPARAM(vm.slider_step as usize);
+        let range = LPARAM(((vm.slider_max as isize) << 16) | vm.slider_min as isize);
+        SendMessageW(controls.slider, TBM_SETRANGE, WPARAM(1), range);
+        SendMessageW(controls.slider, TBM_SETTICFREQ, step, LPARAM(0));
+        SendMessageW(controls.slider, TBM_SETLINESIZE, step, LPARAM(0));
+        SendMessageW(controls.slider, TBM_SETPAGESIZE, step, LPARAM(0));
+    }
+
+    let pos = if vm.limit_enabled {
+        let pos = vm.slider_pos;
+        if SLIDER_POS.swap(pos as u64, Ordering::SeqCst) != pos as u64 {
+            SendMessageW(controls.slider, TBM_SETPOS, WPARAM(1), LPARAM(pos as isize));
+        }
+        pos
+    } else {
+        SLIDER_POS.load(Ordering::SeqCst) as u8
+    };
+    set_text(controls.slider_value, &format!("{pos}%"));
+    let _ = EnableWindow(controls.slider, vm.limit_enabled);
+}
+
+/// Trackbar scroll: snap to the step grid and submit only a value that
+/// actually changed. The service executor already coalesces a drag, so there
+/// is no debounce timer here.
+unsafe fn on_slider_scroll(controls: &Controls) {
+    let raw = SendMessageW(controls.slider, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as u8;
+    // Same clamped grid the view model used, so the snapped value can never
+    // land outside the trackbar range and bounce back through WM_HSCROLL.
+    let range = model::SliderRange {
+        min: SLIDER_MIN.load(Ordering::SeqCst) as u8,
+        max: SLIDER_MAX.load(Ordering::SeqCst) as u8,
+        step: SLIDER_STEP.load(Ordering::SeqCst) as u8,
+    };
+    let snapped = range.snap(raw);
+    let previous = SLIDER_POS.swap(snapped as u64, Ordering::SeqCst) as u8;
+    if snapped != raw {
+        SendMessageW(controls.slider, TBM_SETPOS, WPARAM(1), LPARAM(snapped as isize));
+    }
+    set_text(controls.slider_value, &format!("{snapped}%"));
+    if snapped != previous {
+        sampler::set_limit(snapped);
+        refresh_controls();
+    }
+}
+
 unsafe fn relayout(hwnd: HWND) {
     let raw = CONTROLS.load(Ordering::SeqCst);
     if raw.is_null() {
@@ -558,6 +669,8 @@ unsafe fn relayout(hwnd: HWND) {
     place(controls.power, &geometry.power);
     place(controls.info, &geometry.info);
     place(controls.note, &geometry.limit_note);
+    place(controls.slider, &geometry.slider);
+    place(controls.slider_value, &geometry.slider_value);
     place(controls.schedule_state, &geometry.schedule_state);
     place(controls.schedule_detail, &geometry.schedule_detail);
     place(controls.schedule, &geometry.schedule_button);
@@ -591,6 +704,7 @@ unsafe fn apply_fonts(controls: &Controls) {
         (controls.power, f.hero_power),
         (controls.info, f.info),
         (controls.note, f.control),
+        (controls.slider_value, f.control),
         (controls.schedule_state, f.info),
         (controls.schedule_detail, f.label),
         (controls.schedule, f.chip),
@@ -722,7 +836,13 @@ unsafe fn set_checked(hwnd: HWND, checked: bool) {
 }
 
 unsafe fn initial_focus(controls: &Controls) -> HWND {
-    for hwnd in [controls.radios[0], controls.one_shot, controls.autostart, controls.repair] {
+    for hwnd in [
+        controls.radios[0],
+        controls.slider,
+        controls.one_shot,
+        controls.autostart,
+        controls.repair,
+    ] {
         if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() {
             return hwnd;
         }
@@ -758,6 +878,16 @@ fn work_area() -> layout::Rect {
         w: wr.right - wr.left,
         h: wr.bottom - wr.top,
     }
+}
+
+/// Registers the common-control classes (the native trackbar needs one; this
+/// app ships no comctl32 v6 manifest, so v5 requires the explicit call).
+unsafe fn init_common_controls() {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_BAR_CLASSES,
+    };
+    let _ = InitCommonControlsEx(&icc);
 }
 
 unsafe fn high_contrast_on() -> bool {
@@ -1149,16 +1279,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                     refresh_controls();
                 }
                 _ if notification == BN_CLICKED => match id {
-                    ID_LIMIT_70 => {
-                        sampler::set_limit(70);
-                        refresh_controls();
-                    }
                     ID_LIMIT_80 => {
                         sampler::set_limit(80);
                         refresh_controls();
                     }
-                    ID_LIMIT_90 => {
-                        sampler::set_limit(90);
+                    ID_LIMIT_100 => {
+                        sampler::set_limit(100);
                         refresh_controls();
                     }
                     ID_ONE_SHOT => {
@@ -1170,6 +1296,16 @@ unsafe extern "system" fn flyout_wnd_proc(
                     _ => {}
                 },
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_HSCROLL => {
+            let raw = CONTROLS.load(Ordering::SeqCst);
+            if !raw.is_null() {
+                let controls = &*raw;
+                if HWND(lparam.0 as *mut c_void) == controls.slider {
+                    on_slider_scroll(controls);
+                }
             }
             LRESULT(0)
         }

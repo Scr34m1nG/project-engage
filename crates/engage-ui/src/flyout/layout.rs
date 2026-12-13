@@ -28,6 +28,12 @@ const CELL_PAD_X: i32 = 8;
 const TITLE_BLOCK_WIDTH: i32 = 148;
 const CHIP_WIDTH: i32 = 122;
 const LIMIT_LABEL_WIDTH: i32 = 106;
+/// Caption band of the limit row, above the trackbar.
+const LIMIT_NOTE_TOP: i32 = 3;
+const LIMIT_NOTE_HEIGHT: i32 = 13;
+const SLIDER_HEIGHT: i32 = 24;
+/// Right-aligned `85%` beside the trackbar.
+const SLIDER_VALUE_WIDTH: i32 = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -92,7 +98,9 @@ pub struct Layout {
     pub controls_rule: Rect,
     pub limit_label: Rect,
     pub limit_note: Rect,
-    pub radios: [Rect; 3],
+    pub radios: [Rect; 2],
+    pub slider: Rect,
+    pub slider_value: Rect,
     pub one_shot: Rect,
     pub autostart: Rect,
     /// Offline only; replaces the limit and one-shot rows.
@@ -327,18 +335,32 @@ pub fn compute(dpi: u32) -> Layout {
 
     let radio_x = controls.x + s(121);
     let radio_gap = s(INSET);
-    let radio_w = (controls.right() - s(INSET) - radio_x - radio_gap * 2) / 3;
-    let radios = [0, 1, 2].map(|i| Rect {
+    let radio_w = (controls.right() - s(INSET) - radio_x - radio_gap) / 2;
+    let radios = [0, 1].map(|i| Rect {
         x: radio_x + i as i32 * (radio_w + radio_gap),
         y: controls.y,
         w: radio_w,
         h: s(CONTROL_ROW_HEIGHT),
     });
+    // Caption band first, trackbar band under it: the two never overlap and
+    // both fit inside the 44 px control row.
     let limit_note = Rect {
         x: radio_x,
-        y: controls.y,
+        y: controls.y + s(LIMIT_NOTE_TOP),
         w: controls.right() - s(INSET) - radio_x,
-        h: s(CONTROL_ROW_HEIGHT),
+        h: s(LIMIT_NOTE_HEIGHT),
+    };
+    let slider_value = Rect {
+        x: controls.right() - s(INSET) - s(SLIDER_VALUE_WIDTH),
+        y: limit_note.bottom() + s(1),
+        w: s(SLIDER_VALUE_WIDTH),
+        h: s(SLIDER_HEIGHT),
+    };
+    let slider = Rect {
+        x: radio_x,
+        y: slider_value.y,
+        w: slider_value.x - s(INSET) - radio_x,
+        h: slider_value.h,
     };
 
     let one_shot = Rect {
@@ -405,6 +427,8 @@ pub fn compute(dpi: u32) -> Layout {
         limit_label,
         limit_note,
         radios,
+        slider,
+        slider_value,
         one_shot,
         autostart,
         repair,
@@ -438,6 +462,8 @@ mod tests {
             l.controls,
             l.limit_label,
             l.limit_note,
+            l.slider,
+            l.slider_value,
             l.one_shot,
             l.autostart,
             l.repair,
@@ -503,7 +529,6 @@ mod tests {
                 assert!(!row[0].overlaps(&row[1]), "grid cells overlap at {dpi} dpi");
             }
             assert!(!l.radios[0].overlaps(&l.radios[1]));
-            assert!(!l.radios[1].overlaps(&l.radios[2]));
         }
     }
 
@@ -573,7 +598,7 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
             assert!(l.radios[0].x >= l.controls.x);
-            assert!(l.radios[2].right() <= l.controls.right());
+            assert!(l.radios[1].right() <= l.controls.right() - mul_div(INSET, dpi));
             assert!(l.limit_label.right() <= l.radios[0].x);
             assert!(l.limit_note.x >= l.limit_label.right());
             assert!(l.limit_note.right() <= l.controls.right());
@@ -583,6 +608,55 @@ mod tests {
             assert_eq!(l.repair.y, l.controls.y);
             assert_eq!(l.repair.h, l.one_shot.h);
         }
+    }
+
+    #[test]
+    fn slider_band_fits_the_limit_row_without_overlaps() {
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            let gutter = mul_div(INSET, dpi);
+
+            // Inside the row, under the caption band, above the one-shot row.
+            assert!(l.slider.x >= l.limit_label.right(), "slider under label at {dpi}");
+            assert!(l.slider.y >= l.limit_note.bottom(), "slider over note at {dpi}");
+            assert!(
+                l.slider.bottom() <= l.one_shot.y,
+                "slider clipped at the row bottom at {dpi}"
+            );
+            assert!(
+                l.slider.y >= l.controls.y + mul_div(LIMIT_NOTE_TOP, dpi),
+                "slider above the caption gutter at {dpi}"
+            );
+
+            // The value label takes the right edge; the trackbar keeps a gutter.
+            assert!(l.slider.right() <= l.slider_value.x - gutter);
+            assert_eq!(l.slider_value.right(), l.controls.right() - gutter);
+            assert_eq!(l.slider_value.y, l.slider.y);
+            assert_eq!(l.slider_value.h, l.slider.h);
+
+            // No rect of the band collides with the label block or the caption.
+            assert!(!l.slider.overlaps(&l.limit_label));
+            assert!(!l.slider.overlaps(&l.limit_note));
+            assert!(!l.slider_value.overlaps(&l.limit_label));
+            assert!(!l.slider_value.overlaps(&l.limit_note));
+
+            // Both radios tile the control area the slider uses.
+            assert_eq!(l.radios[0].x, l.slider.x);
+            assert!(l.radios[0].w > 0 && l.radios[1].w > 0);
+            assert_eq!(l.radios[0].w, l.radios[1].w);
+        }
+    }
+
+    #[test]
+    fn slider_row_numbers_at_96_dpi() {
+        let l = compute(96);
+        assert_eq!(l.window, Rect { x: 0, y: 0, w: 412, h: 584 });
+        assert_eq!(l.slider, Rect { x: 124, y: l.slider.y, w: 207, h: 24 });
+        assert_eq!(l.slider_value, Rect { x: 335, y: l.slider.y, w: 64, h: 24 });
+        assert_eq!(l.limit_note, Rect { x: 124, y: l.controls.y + 3, w: 275, h: 13 });
+        assert_eq!(l.slider.y, l.controls.y + 17);
+        assert_eq!(l.radios[0], Rect { x: 124, y: l.controls.y, w: 135, h: 44 });
+        assert_eq!(l.radios[1], Rect { x: 263, y: l.controls.y, w: 135, h: 44 });
     }
 
     #[test]

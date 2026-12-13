@@ -6,13 +6,18 @@ use engage_ipc::{BatteryHealth, BatteryTelemetry, IpcResponse, ScheduleConfig, S
 
 pub const VARIABLE_CAPABILITY: &str = "NativeVariableLimit";
 pub const FIXED_CAPABILITY: &str = "FixedToggleWithHysteresis";
+pub const EXPERIMENTAL_CAPABILITY: &str = "Experimental";
 pub const FIXED_CEILING_PCT: u8 = 80;
-pub const RADIO_LIMITS: [u8; 3] = [70, 80, 90];
+/// FR-4: a fixed-toggle controller has exactly two targets, the 80% care-mode
+/// ceiling and an explicit full-charge top-up.
+pub const FIXED_LIMITS: [u8; 2] = [80, 100];
+pub const EXPERIMENTAL_NOTE: &str = "EXPERIMENTAL VENDOR — NOT VERIFIED";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitCapability {
     Variable,
     Fixed,
+    Experimental,
     Unsupported,
 }
 
@@ -20,6 +25,7 @@ pub fn limit_capability(capability: &str) -> LimitCapability {
     match capability {
         VARIABLE_CAPABILITY => LimitCapability::Variable,
         FIXED_CAPABILITY => LimitCapability::Fixed,
+        EXPERIMENTAL_CAPABILITY => LimitCapability::Experimental,
         _ => LimitCapability::Unsupported,
     }
 }
@@ -27,8 +33,56 @@ pub fn limit_capability(capability: &str) -> LimitCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitKind {
     Radios,
+    Slider,
     Static,
     Hidden,
+}
+
+/// One step grid of the custom-threshold trackbar (FR-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliderRange {
+    pub min: u8,
+    pub max: u8,
+    pub step: u8,
+}
+
+/// Grid an old service payload implies: the 70/80/90 presets in tens.
+pub const FALLBACK_SLIDER: SliderRange = SliderRange { min: 70, max: 90, step: 10 };
+
+impl SliderRange {
+    /// The service-provided grid, or [`FALLBACK_SLIDER`] when the payload
+    /// carries no usable range (old service sends zeros).
+    pub fn from_status(status: &IpcResponse) -> Self {
+        let candidate = Self {
+            min: status.min_limit,
+            max: status.max_limit,
+            step: status.step,
+        };
+        if candidate.is_usable() {
+            candidate
+        } else {
+            FALLBACK_SLIDER
+        }
+    }
+
+    fn is_usable(self) -> bool {
+        self.min > 0 && self.max > self.min && self.step > 0 && self.step <= self.max - self.min
+    }
+
+    /// Nearest grid boundary, clamped into `min..=max`.
+    pub fn snap(self, percent: u8) -> u8 {
+        snap_to_step(percent.clamp(self.min, self.max), self.min, self.step).min(self.max)
+    }
+}
+
+/// Nearest `min + k * step` boundary (halves round up). Never clamps.
+pub fn snap_to_step(value: u8, min: u8, step: u8) -> u8 {
+    if step == 0 || value <= min {
+        return value;
+    }
+    let offset = (value - min) as u16;
+    let steps = (offset + step as u16 / 2) / step as u16;
+    (min as u16 + steps * step as u16).min(u8::MAX as u16) as u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,10 +301,15 @@ pub struct ViewModel {
     pub health: HealthView,
     pub schedule: ScheduleView,
     pub limit_kind: LimitKind,
-    /// Static copy shown in the limit control row (fixed / unsupported).
+    /// Caption of the limit row: the fixed legacy cap, the FR-4.4 snap /
+    /// firmware note, or the experimental warning. Empty hides the row.
     pub limit_note: String,
     pub limit_enabled: bool,
     pub checked_limit: Option<u8>,
+    pub slider_min: u8,
+    pub slider_max: u8,
+    pub slider_step: u8,
+    pub slider_pos: u8,
     pub one_shot_visible: bool,
     pub one_shot_enabled: bool,
     pub one_shot_checked: bool,
@@ -301,10 +360,14 @@ pub fn telemetry_line(enabled: bool, telemetry: Option<BatteryTelemetry>) -> Opt
     Some(format!("{amps:.2} A / {:.1} W", sample.watts()))
 }
 
-/// Effective limit the hardware is actually holding. Fixed-toggle controllers
-/// cap every target below 100 at their 80% care-mode ceiling; an explicit 100
-/// (schedule restore, legacy config) means full charge with no cap.
+/// Effective limit the hardware is actually holding. The service reports it
+/// directly (PRD 5.2); old payloads without one fall back to the fixed-toggle
+/// rule: an explicit 100 (schedule restore, legacy config) is full charge, any
+/// lower target is capped at the 80% care-mode ceiling.
 pub fn effective_limit(status: &IpcResponse) -> u8 {
+    if status.effective_limit != 0 {
+        return status.effective_limit;
+    }
     if limit_capability(&status.capability) == LimitCapability::Fixed {
         if status.one_shot_active || status.active_limit >= 100 {
             100
@@ -388,6 +451,7 @@ fn capability_value(capability: &str) -> String {
     match limit_capability(capability) {
         LimitCapability::Variable => "NATIVE VARIABLE".to_string(),
         LimitCapability::Fixed => "FIXED TOGGLE".to_string(),
+        LimitCapability::Experimental => "EXPERIMENTAL".to_string(),
         LimitCapability::Unsupported => {
             if capability.trim().is_empty() {
                 "UNKNOWN".to_string()
@@ -401,10 +465,26 @@ fn capability_value(capability: &str) -> String {
 fn limit_field(capability: LimitCapability, effective: u8) -> String {
     match capability {
         LimitCapability::Unsupported => "NOT SUPPORTED".to_string(),
+        LimitCapability::Experimental => "NOT ENFORCED".to_string(),
         LimitCapability::Fixed if effective >= 100 => format!("{effective}% (FULL CHARGE)"),
         LimitCapability::Fixed => format!("{effective}% (HARDWARE CAP)"),
         LimitCapability::Variable => format!("{effective}%"),
     }
+}
+
+/// FR-4.4: only statements the service actually reported. The firmware note
+/// appears only for a real read-back, never as a claim about one.
+fn variable_limit_note(status: &IpcResponse, requested: u8, effective: u8) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if requested != 0 && effective != 0 && requested != effective {
+        parts.push(format!("HARDWARE SNAPS TO {effective}%"));
+    }
+    if let Some(reported) = status.hardware_limit {
+        if reported != effective {
+            parts.push(format!("FIRMWARE REPORTS {reported}%"));
+        }
+    }
+    parts.join(" · ")
 }
 
 fn hero_power(plugged: bool, charging: bool) -> &'static str {
@@ -421,7 +501,10 @@ fn hero_state(capability: LimitCapability, effective: u8, status: &IpcResponse) 
     if status.one_shot_active {
         return "ONE-SHOT TO 100%".to_string();
     }
-    if capability == LimitCapability::Unsupported {
+    if matches!(
+        capability,
+        LimitCapability::Unsupported | LimitCapability::Experimental
+    ) {
         return "PROTECTION UNAVAILABLE".to_string();
     }
     let above_limit = status.is_plugged_in && status.battery_percent > effective;
@@ -457,6 +540,10 @@ pub fn build(input: &Input) -> ViewModel {
         limit_note: String::new(),
         limit_enabled: false,
         checked_limit: None,
+        slider_min: FALLBACK_SLIDER.min,
+        slider_max: FALLBACK_SLIDER.max,
+        slider_step: FALLBACK_SLIDER.step,
+        slider_pos: FALLBACK_SLIDER.min,
         one_shot_visible: false,
         one_shot_enabled: false,
         one_shot_checked: false,
@@ -504,7 +591,7 @@ pub fn build(input: &Input) -> ViewModel {
 
     vm.percent_text = format!("{}%", status.battery_percent);
     vm.limit_text = match capability {
-        LimitCapability::Unsupported => "LIMIT N/A".to_string(),
+        LimitCapability::Unsupported | LimitCapability::Experimental => "LIMIT N/A".to_string(),
         _ => format!("LIMIT {effective}%"),
     };
     vm.state_text = hero_state(capability, effective, status);
@@ -554,26 +641,43 @@ pub fn build(input: &Input) -> ViewModel {
 
     match capability {
         LimitCapability::Variable => {
-            vm.limit_kind = LimitKind::Radios;
-            vm.limit_enabled = !input.pending;
-            let selected = if status.one_shot_active {
-                status.previous_limit
+            let range = SliderRange::from_status(status);
+            let requested = if status.requested_limit != 0 {
+                status.requested_limit
             } else {
                 status.active_limit
             };
-            vm.checked_limit = RADIO_LIMITS.contains(&selected).then_some(selected);
+            vm.limit_kind = LimitKind::Slider;
+            vm.slider_min = range.min;
+            vm.slider_max = range.max;
+            vm.slider_step = range.step;
+            vm.slider_pos = range.snap(requested);
+            vm.limit_note = variable_limit_note(status, requested, effective);
+            vm.limit_enabled = !input.pending;
             vm.one_shot_visible = true;
             vm.one_shot_enabled = !input.pending;
         }
         LimitCapability::Fixed => {
-            vm.limit_kind = LimitKind::Static;
-            vm.limit_note = if effective >= 100 {
-                "FULL CHARGE (NO HARDWARE CAP)".to_string()
+            let checked = if status.one_shot_active || effective >= 100 {
+                100
             } else {
-                format!("HARDWARE CAP: {FIXED_CEILING_PCT}%")
+                FIXED_CEILING_PCT
             };
+            vm.limit_kind = LimitKind::Radios;
+            vm.checked_limit = Some(checked);
+            // No caption: the two radio labels and the grid's
+            // `80% (HARDWARE CAP)` value carry the meaning, and the caption
+            // band would sit on top of the radios.
+            vm.limit_enabled = !input.pending;
             vm.one_shot_visible = true;
             vm.one_shot_enabled = !input.pending;
+        }
+        LimitCapability::Experimental => {
+            vm.limit_kind = LimitKind::Static;
+            vm.limit_note = EXPERIMENTAL_NOTE.to_string();
+            vm.chip_tone = ChipTone::Unsupported;
+            vm.chip_text = "EXPERIMENTAL".to_string();
+            vm.window_title = "Project Engage — PROTECTION UNAVAILABLE".to_string();
         }
         LimitCapability::Unsupported => {
             vm.limit_kind = LimitKind::Static;
@@ -625,9 +729,26 @@ mod tests {
         }
     }
 
+    /// Keeps the requested/effective pair coherent with the target under test.
+    fn at(mut status: IpcResponse, requested: u8, effective: u8) -> IpcResponse {
+        status.active_limit = requested;
+        status.requested_limit = requested;
+        status.effective_limit = effective;
+        status
+    }
+
+    fn variable(min: u8, max: u8, step: u8, requested: u8, effective: u8) -> IpcResponse {
+        let mut s = at(status(VARIABLE_CAPABILITY), requested, effective);
+        s.supports_custom_limit = true;
+        s.min_limit = min;
+        s.max_limit = max;
+        s.step = step;
+        s
+    }
+
     #[test]
     fn datasheet_online_variable() {
-        let s = status(VARIABLE_CAPABILITY);
+        let s = variable(50, 100, 5, 85, 80);
         let vm = build(&Input {
             status: Some(&s),
             autostart: true,
@@ -659,8 +780,11 @@ mod tests {
         assert_eq!(vm.rows[3].left.value, "NEVER");
         assert_eq!(vm.rows[3].right.value, "NONE");
 
-        assert_eq!(vm.limit_kind, LimitKind::Radios);
-        assert_eq!(vm.checked_limit, Some(80));
+        assert_eq!(vm.limit_kind, LimitKind::Slider);
+        assert_eq!((vm.slider_min, vm.slider_max, vm.slider_step), (50, 100, 5));
+        assert_eq!(vm.slider_pos, 85);
+        assert_eq!(vm.limit_note, "HARDWARE SNAPS TO 80%");
+        assert_eq!(vm.checked_limit, None);
         assert!(vm.limit_enabled);
         assert!(vm.one_shot_visible && vm.one_shot_enabled);
         assert!(!vm.one_shot_checked);
@@ -748,10 +872,9 @@ mod tests {
 
     #[test]
     fn datasheet_one_shot() {
-        let mut s = status(VARIABLE_CAPABILITY);
+        let mut s = variable(50, 100, 5, 100, 100);
         s.one_shot_active = true;
         s.previous_limit = 70;
-        s.active_limit = 100;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
 
         assert_eq!(vm.chip_text, "ONE-SHOT");
@@ -761,13 +884,14 @@ mod tests {
         assert_eq!(vm.rows[2].left.value, "100%");
         assert_eq!(vm.rows[2].right.value, "ON");
         assert!(vm.one_shot_checked);
-        assert_eq!(vm.checked_limit, Some(70));
+        assert_eq!(vm.limit_kind, LimitKind::Slider);
+        assert_eq!(vm.slider_pos, 100);
+        assert_eq!(vm.limit_note, "");
     }
 
     #[test]
     fn datasheet_fixed_hardware_cap() {
-        let mut s = status(FIXED_CAPABILITY);
-        s.active_limit = 90;
+        let s = at(status(FIXED_CAPABILITY), 90, 80);
         let vm = build(&Input { status: Some(&s), ..Input::default() });
 
         assert_eq!(vm.chip_text, "PROTECTED");
@@ -775,9 +899,10 @@ mod tests {
         assert_eq!(vm.rows[1].right.value, "FIXED TOGGLE");
         assert_eq!(vm.rows[2].left.value, "80% (HARDWARE CAP)");
         assert_eq!(vm.state_text, "PROTECTED AT 80%");
-        assert_eq!(vm.limit_kind, LimitKind::Static);
-        assert_eq!(vm.limit_note, "HARDWARE CAP: 80%");
-        assert_eq!(vm.checked_limit, None);
+        assert_eq!(vm.limit_kind, LimitKind::Radios);
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.checked_limit, Some(80));
+        assert!(vm.limit_enabled);
         assert!(vm.one_shot_visible);
     }
 
@@ -1255,33 +1380,267 @@ mod tests {
 
     #[test]
     fn effective_limit_accounts_for_fixed_capability() {
-        let mut fixed = status(FIXED_CAPABILITY);
-        fixed.active_limit = 90;
+        let fixed = at(status(FIXED_CAPABILITY), 90, 80);
         assert_eq!(effective_limit(&fixed), 80);
 
-        let mut fixed_full = status(FIXED_CAPABILITY);
-        fixed_full.active_limit = 100;
+        let fixed_full = at(status(FIXED_CAPABILITY), 100, 100);
         assert_eq!(effective_limit(&fixed_full), 100);
 
-        let mut fixed_one_shot = status(FIXED_CAPABILITY);
+        let mut fixed_one_shot = at(status(FIXED_CAPABILITY), 100, 100);
         fixed_one_shot.one_shot_active = true;
-        fixed_one_shot.active_limit = 100;
         assert_eq!(effective_limit(&fixed_one_shot), 100);
 
-        let mut variable = status(VARIABLE_CAPABILITY);
-        variable.active_limit = 90;
+        let variable = at(status(VARIABLE_CAPABILITY), 90, 90);
         assert_eq!(effective_limit(&variable), 90);
     }
 
     #[test]
+    fn effective_limit_prefers_the_service_value() {
+        // PRD 5.2: the service decides (ASUS snaps 85 to 80); the UI never
+        // recomputes it from the fixed-toggle rule.
+        let variable = variable(50, 100, 5, 85, 80);
+        assert_eq!(effective_limit(&variable), 80);
+    }
+
+    #[test]
+    fn effective_limit_falls_back_for_old_payloads_without_one() {
+        let mut old_fixed = status(FIXED_CAPABILITY);
+        old_fixed.active_limit = 90;
+        old_fixed.requested_limit = 0;
+        old_fixed.effective_limit = 0;
+        assert_eq!(effective_limit(&old_fixed), 80);
+
+        let mut old_full = status(FIXED_CAPABILITY);
+        old_full.active_limit = 100;
+        old_full.requested_limit = 0;
+        old_full.effective_limit = 0;
+        assert_eq!(effective_limit(&old_full), 100);
+
+        let mut old_variable = status(VARIABLE_CAPABILITY);
+        old_variable.active_limit = 90;
+        old_variable.requested_limit = 0;
+        old_variable.effective_limit = 0;
+        assert_eq!(effective_limit(&old_variable), 90);
+    }
+
+    #[test]
+    fn fixed_offers_exactly_the_two_presets() {
+        assert_eq!(FIXED_LIMITS, [80, 100]);
+        for (active, effective, checked) in [(80, 80, 80), (100, 100, 100), (70, 80, 80), (90, 80, 80)]
+        {
+            let s = at(status(FIXED_CAPABILITY), active, effective);
+            let vm = build(&Input { status: Some(&s), ..Input::default() });
+            assert_eq!(vm.limit_kind, LimitKind::Radios, "active {active}");
+            assert_eq!(vm.checked_limit, Some(checked), "active {active}");
+            assert!(FIXED_LIMITS.contains(&checked));
+        }
+    }
+
+    #[test]
+    fn legacy_fixed_70_selects_80_without_a_caption() {
+        let s = at(status(FIXED_CAPABILITY), 70, 80);
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.checked_limit, Some(80));
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.rows[2].left.value, "80% (HARDWARE CAP)");
+        assert_eq!(vm.limit_text, "LIMIT 80%");
+    }
+
+    #[test]
+    fn legacy_fixed_90_selects_80_without_a_caption() {
+        let s = at(status(FIXED_CAPABILITY), 90, 80);
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.checked_limit, Some(80));
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.limit_kind, LimitKind::Radios);
+        assert_eq!(vm.rows[2].left.value, "80% (HARDWARE CAP)");
+    }
+
+    #[test]
+    fn fixed_without_a_legacy_target_has_no_note() {
+        for active in [80, 100] {
+            let s = at(status(FIXED_CAPABILITY), active, active);
+            let vm = build(&Input { status: Some(&s), ..Input::default() });
+            assert_eq!(vm.limit_note, "", "active {active}");
+        }
+    }
+
+    #[test]
+    fn fixed_one_shot_selects_100() {
+        let mut s = at(status(FIXED_CAPABILITY), 100, 100);
+        s.one_shot_active = true;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.checked_limit, Some(100));
+        assert!(vm.one_shot_checked);
+    }
+
+    #[test]
+    fn fixed_controls_are_disabled_while_pending() {
+        let s = at(status(FIXED_CAPABILITY), 80, 80);
+        let vm = build(&Input {
+            status: Some(&s),
+            pending: true,
+            ..Input::default()
+        });
+
+        assert!(!vm.limit_enabled);
+        assert!(!vm.one_shot_enabled);
+    }
+
+    #[test]
+    fn variable_slider_uses_the_service_range() {
+        let s = variable(50, 100, 5, 85, 85);
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.limit_kind, LimitKind::Slider);
+        assert_eq!((vm.slider_min, vm.slider_max, vm.slider_step), (50, 100, 5));
+        assert_eq!(vm.slider_pos, 85);
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.checked_limit, None);
+    }
+
+    #[test]
+    fn variable_slider_falls_back_to_the_preset_grid_for_old_payloads() {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.min_limit = 0;
+        s.max_limit = 0;
+        s.step = 0;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.limit_kind, LimitKind::Slider);
+        assert_eq!((vm.slider_min, vm.slider_max, vm.slider_step), (70, 90, 10));
+        assert_eq!(vm.slider_pos, 80);
+    }
+
+    #[test]
+    fn variable_slider_rejects_an_unusable_range() {
+        let mut zero_min = variable(0, 90, 10, 80, 80);
+        zero_min.min_limit = 0;
+        assert_eq!(SliderRange::from_status(&zero_min), FALLBACK_SLIDER);
+
+        let mut inverted = variable(0, 90, 10, 80, 80);
+        inverted.min_limit = 95;
+        assert_eq!(SliderRange::from_status(&inverted), FALLBACK_SLIDER);
+
+        let mut coarse = variable(0, 90, 10, 80, 80);
+        coarse.step = 40;
+        assert_eq!(SliderRange::from_status(&coarse), FALLBACK_SLIDER);
+    }
+
+    #[test]
+    fn variable_slider_snaps_and_clamps_into_the_range() {
+        let range = SliderRange {
+            min: 50,
+            max: 100,
+            step: 5,
+        };
+        assert_eq!(range.snap(87), 85);
+        assert_eq!(range.snap(88), 90);
+        assert_eq!(range.snap(120), 100);
+        assert_eq!(range.snap(12), 50);
+        assert_eq!(range.snap(50), 50);
+        assert_eq!(range.snap(100), 100);
+
+        // A max off the step grid must still clamp inside the range.
+        let ragged = SliderRange {
+            min: 50,
+            max: 56,
+            step: 4,
+        };
+        assert_eq!(ragged.snap(56), 56);
+    }
+
+    #[test]
+    fn snap_to_step_rounds_to_the_nearest_boundary() {
+        assert_eq!(snap_to_step(84, 70, 10), 80);
+        assert_eq!(snap_to_step(85, 70, 10), 90);
+        assert_eq!(snap_to_step(70, 70, 10), 70);
+        assert_eq!(snap_to_step(60, 70, 10), 60);
+        assert_eq!(snap_to_step(87, 50, 5), 85);
+        assert_eq!(snap_to_step(90, 70, 0), 90);
+    }
+
+    #[test]
+    fn variable_slider_position_uses_the_requested_limit() {
+        let mut s = variable(50, 100, 5, 85, 80);
+        s.active_limit = 95;
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.slider_pos, 85);
+
+        // Old payload without a requested value: the applied limit stands in.
+        let mut old = variable(50, 100, 5, 90, 90);
+        old.requested_limit = 0;
+        let vm = build(&Input { status: Some(&old), ..Input::default() });
+        assert_eq!(vm.slider_pos, 90);
+    }
+
+    #[test]
+    fn variable_note_reports_firmware_readback_only_when_present() {
+        let mut s = variable(50, 100, 5, 80, 80);
+        s.hardware_limit = Some(78);
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.limit_note, "FIRMWARE REPORTS 78%");
+
+        // A read-back that agrees with the effective limit says nothing.
+        let mut agreeing = variable(50, 100, 5, 80, 80);
+        agreeing.hardware_limit = Some(80);
+        let vm = build(&Input {
+            status: Some(&agreeing),
+            ..Input::default()
+        });
+        assert_eq!(vm.limit_note, "");
+    }
+
+    #[test]
+    fn variable_note_combines_snap_and_firmware_only_when_both_apply() {
+        let mut s = variable(50, 100, 5, 85, 80);
+        s.hardware_limit = Some(78);
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+        assert_eq!(vm.limit_note, "HARDWARE SNAPS TO 80% · FIRMWARE REPORTS 78%");
+    }
+
+    #[test]
+    fn variable_note_is_silent_without_service_limits() {
+        let mut old = status(VARIABLE_CAPABILITY);
+        old.requested_limit = 0;
+        old.effective_limit = 0;
+        let vm = build(&Input { status: Some(&old), ..Input::default() });
+        assert_eq!(vm.limit_note, "");
+    }
+
+    #[test]
+    fn datasheet_experimental_vendor() {
+        let mut s = status(EXPERIMENTAL_CAPABILITY);
+        s.vendor = "Dell".to_string();
+        let vm = build(&Input { status: Some(&s), ..Input::default() });
+
+        assert_eq!(vm.chip_text, "EXPERIMENTAL");
+        assert_eq!(vm.chip_tone, ChipTone::Unsupported);
+        assert!(vm.chip_tone.dark_text());
+        assert_eq!(vm.limit_kind, LimitKind::Static);
+        assert_eq!(vm.limit_note, EXPERIMENTAL_NOTE);
+        assert_eq!(vm.limit_note, "EXPERIMENTAL VENDOR — NOT VERIFIED");
+        assert_eq!(vm.rows[1].right.value, "EXPERIMENTAL");
+        assert_eq!(vm.rows[2].left.value, "NOT ENFORCED");
+        assert_eq!(vm.limit_text, "LIMIT N/A");
+        assert_eq!(vm.state_text, "PROTECTION UNAVAILABLE");
+        assert!(!vm.one_shot_visible);
+        assert!(!vm.repair_visible);
+        assert_eq!(vm.window_title, "Project Engage — PROTECTION UNAVAILABLE");
+    }
+
+    #[test]
     fn fixed_full_charge_at_100_has_no_hardware_cap() {
-        let mut s = status(FIXED_CAPABILITY);
-        s.active_limit = 100;
+        let mut s = at(status(FIXED_CAPABILITY), 100, 100);
         s.battery_percent = 95;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
 
         assert_eq!(vm.limit_text, "LIMIT 100%");
-        assert_eq!(vm.limit_note, "FULL CHARGE (NO HARDWARE CAP)");
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.checked_limit, Some(100));
         assert_eq!(vm.rows[2].left.value, "100% (FULL CHARGE)");
         assert_eq!(vm.state_text, "PROTECTED AT 100%");
         assert_eq!(vm.chip_text, "PROTECTED");
@@ -1289,8 +1648,7 @@ mod tests {
 
     #[test]
     fn fixed_full_charge_charging_at_100() {
-        let mut s = status(FIXED_CAPABILITY);
-        s.active_limit = 100;
+        let mut s = at(status(FIXED_CAPABILITY), 100, 100);
         s.is_charging = true;
         s.battery_percent = 95;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
@@ -1303,20 +1661,20 @@ mod tests {
 
     #[test]
     fn fixed_one_shot_grid_says_full_charge() {
-        let mut s = status(FIXED_CAPABILITY);
+        let mut s = at(status(FIXED_CAPABILITY), 100, 100);
         s.one_shot_active = true;
-        s.active_limit = 100;
         let vm = build(&Input { status: Some(&s), ..Input::default() });
 
         assert_eq!(vm.state_text, "ONE-SHOT TO 100%");
         assert_eq!(vm.rows[2].left.value, "100% (FULL CHARGE)");
-        assert_eq!(vm.limit_note, "FULL CHARGE (NO HARDWARE CAP)");
+        assert_eq!(vm.limit_note, "");
+        assert_eq!(vm.limit_kind, LimitKind::Radios);
+        assert_eq!(vm.checked_limit, Some(100));
     }
 
     #[test]
     fn native_variable_limit_100_stays_plain() {
-        let mut s = status(VARIABLE_CAPABILITY);
-        s.active_limit = 100;
+        let s = at(status(VARIABLE_CAPABILITY), 100, 100);
         let vm = build(&Input { status: Some(&s), ..Input::default() });
 
         assert_eq!(vm.limit_text, "LIMIT 100%");
