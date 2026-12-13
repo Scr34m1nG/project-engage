@@ -58,6 +58,12 @@ static ENGINE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// one backup) before appending. Bounded growth, no new crate.
 const LOG_ROTATE_BYTES: u64 = 1_048_576; // 1 MB
 
+/// Serializes rotate + append across the executor, health, and install
+/// threads: `writeln!` issued several Write calls, so concurrent loggers
+/// interleaved fragments into torn lines. Poisoning is ignored — logging
+/// must never panic.
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 fn rotate_log_if_oversized(log: &Path, max_bytes: u64) {
     let oversized = std::fs::metadata(log).map_or(false, |m| m.len() > max_bytes);
     if !oversized {
@@ -74,17 +80,20 @@ pub fn log_hardware_error(operation: &str, error: &str) {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let line = format!("{timestamp} [{operation}] {error}\n");
     let path = diagnostics::service_log_path();
-    rotate_log_if_oversized(&path, LOG_ROTATE_BYTES);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = writeln!(file, "{timestamp} [{operation}] {error}");
+    if let Ok(_guard) = LOG_LOCK.lock() {
+        rotate_log_if_oversized(&path, LOG_ROTATE_BYTES);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
     }
 }
 

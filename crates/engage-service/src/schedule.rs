@@ -77,8 +77,16 @@ pub fn window_covers(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> bo
 /// The next start or end event, STRICTLY after the current minute (an event
 /// at the current minute is consumed by the tick that fires on it — the
 /// window transition itself is decided from `window_covers`, not from this
-/// list). Searches the next 8 days.
-pub fn next_event(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> Option<NextEvent> {
+/// list). Searches the next 8 days. With `manual_override` (a SetLimit
+/// cancelled the running window, PRD 5.3) End candidates are skipped: the
+/// cancelled window's remainder is dead, so the next armed event is the next
+/// Start.
+pub fn next_event(
+    weekday_mon0: u8,
+    minutes: u16,
+    cfg: &ScheduleConfig,
+    manual_override: bool,
+) -> Option<NextEvent> {
     if !cfg.enabled {
         return None;
     }
@@ -93,17 +101,19 @@ pub fn next_event(weekday_mon0: u8, minutes: u16, cfg: &ScheduleConfig) -> Optio
             );
         }
         // An overnight window's morning end belongs to the previous day.
-        let end_owner = if cfg.start_minutes < cfg.end_minutes {
-            wd
-        } else {
-            prev_weekday(wd)
-        };
-        if day_enabled(cfg.days_mask, end_owner) {
-            consider(
-                &mut best,
-                at_minutes_after(d, minutes, cfg.end_minutes),
-                ScheduleEvent::End,
-            );
+        if !manual_override {
+            let end_owner = if cfg.start_minutes < cfg.end_minutes {
+                wd
+            } else {
+                prev_weekday(wd)
+            };
+            if day_enabled(cfg.days_mask, end_owner) {
+                consider(
+                    &mut best,
+                    at_minutes_after(d, minutes, cfg.end_minutes),
+                    ScheduleEvent::End,
+                );
+            }
         }
     }
     best.map(|(at_minutes, event)| NextEvent { event, at_minutes })
@@ -243,17 +253,18 @@ pub fn next_event_unix(
     minutes: u16,
     unix: u64,
     cfg: &ScheduleConfig,
+    manual_override: bool,
 ) -> Option<u64> {
-    let next = next_event(weekday_mon0, minutes, cfg)?;
+    let next = next_event(weekday_mon0, minutes, cfg, manual_override)?;
     let local_midnight = (unix / 60) * 60 - minutes as u64 * 60;
     Some(local_midnight + next.at_minutes * 60)
 }
 
 /// Unix time of the next event, or 0 when the schedule is off. Used for the
 /// IPC status and the initial timer arm.
-pub fn next_event_unix_now(cfg: &ScheduleConfig) -> u64 {
+pub fn next_event_unix_now(cfg: &ScheduleConfig, manual_override: bool) -> u64 {
     let (weekday, minutes, unix) = now_local();
-    next_event_unix(weekday, minutes, unix, cfg).unwrap_or(0)
+    next_event_unix(weekday, minutes, unix, cfg, manual_override).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -327,7 +338,7 @@ mod tests {
     #[test]
     fn next_event_daily_start_after_gap() {
         // Monday 09:00, overnight 22:00->07:00 daily: next is tonight's start.
-        let n = next_event(0, 540, &overnight()).unwrap();
+        let n = next_event(0, 540, &overnight(), false).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
         assert_eq!(n.at_minutes, 1320);
     }
@@ -336,7 +347,7 @@ mod tests {
     fn next_event_overnight_end_in_the_morning() {
         // Tuesday 02:00: the running overnight window (started Monday 22:00)
         // ends TODAY at 07:00 — at_minutes is relative to today's midnight.
-        let n = next_event(1, 120, &overnight()).unwrap();
+        let n = next_event(1, 120, &overnight(), false).unwrap();
         assert_eq!(n.event, ScheduleEvent::End);
         assert_eq!(n.at_minutes, 420);
     }
@@ -346,7 +357,7 @@ mod tests {
         let mut cfg = overnight();
         cfg.days_mask = 0x04; // Wednesday only
         // Monday 09:00 -> Wednesday 22:00 start.
-        let n = next_event(0, 540, &cfg).unwrap();
+        let n = next_event(0, 540, &cfg, false).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
         assert_eq!(n.at_minutes, 2 * 1440 + 1320);
     }
@@ -355,11 +366,11 @@ mod tests {
     fn next_event_is_strictly_after_now() {
         let cfg = same_day(); // 10:00 -> 22:00
         // At the start minute the start event is consumed; next is the end.
-        let n = next_event(0, 600, &cfg).unwrap();
+        let n = next_event(0, 600, &cfg, false).unwrap();
         assert_eq!(n.event, ScheduleEvent::End);
         assert_eq!(n.at_minutes, 1320);
         // After the end: the next day's start.
-        let n = next_event(0, 1320, &cfg).unwrap();
+        let n = next_event(0, 1320, &cfg, false).unwrap();
         assert_eq!(n.event, ScheduleEvent::Start);
         assert_eq!(n.at_minutes, 1440 + 600);
     }
@@ -379,7 +390,7 @@ mod tests {
         };
         // Monday 11:20:30 local; unix modeled so local midnight is epoch 0.
         let unix = 680 * 60 + 30;
-        let event_epoch = next_event_unix(0, 680, unix, &cfg).unwrap();
+        let event_epoch = next_event_unix(0, 680, unix, &cfg, false).unwrap();
         assert_eq!(event_epoch, (1440 + 677) * 60);
         assert_eq!(event_epoch % 60, 0, "event epochs are minute-aligned");
     }
@@ -388,17 +399,46 @@ mod tests {
     fn next_event_unix_none_when_disabled() {
         let mut off = overnight();
         off.enabled = false;
-        assert_eq!(next_event_unix(0, 540, 1_000_000, &off), None);
+        assert_eq!(next_event_unix(0, 540, 1_000_000, &off, false), None);
     }
 
     #[test]
     fn next_event_none_when_disabled_or_mask_empty() {
         let mut off = overnight();
         off.enabled = false;
-        assert_eq!(next_event(0, 540, &off), None);
+        assert_eq!(next_event(0, 540, &off, false), None);
         let mut no_days = overnight();
         no_days.days_mask = 0;
-        assert_eq!(next_event(0, 540, &no_days), None);
+        assert_eq!(next_event(0, 540, &no_days, false), None);
+    }
+
+    #[test]
+    fn next_event_override_skips_the_cancelled_window_end() {
+        // FR-5.3 regression: Monday 22:30, manual SetLimit killed the
+        // 22:00->07:00 window. The dead remainder's 07:00 End must NOT be
+        // armed; the next Start (Tuesday 22:00) is the next event.
+        let n = next_event(0, 1350, &overnight(), true).unwrap();
+        assert_eq!(n.event, ScheduleEvent::Start);
+        assert_eq!(n.at_minutes, 1440 + 1320);
+    }
+
+    #[test]
+    fn next_event_without_override_still_arms_the_overnight_end() {
+        // Same clock, no override: tonight's window runs to Tuesday 07:00.
+        let n = next_event(0, 1350, &overnight(), false).unwrap();
+        assert_eq!(n.event, ScheduleEvent::End);
+        assert_eq!(n.at_minutes, 1440 + 420);
+    }
+
+    #[test]
+    fn next_event_override_rearms_next_weeks_start_on_a_limited_mask() {
+        // Monday-only mask, Monday 22:30 under override: the next Start is
+        // next Monday 22:00 — still a Start, never a dead window's End.
+        let mut cfg = overnight();
+        cfg.days_mask = 0x01;
+        let n = next_event(0, 1350, &cfg, true).unwrap();
+        assert_eq!(n.event, ScheduleEvent::Start);
+        assert_eq!(n.at_minutes, 7 * 1440 + 1320);
     }
 
     #[test]

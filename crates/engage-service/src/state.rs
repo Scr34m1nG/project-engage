@@ -74,7 +74,9 @@ impl ServiceState {
     /// Pins the config location; production always uses `new` (ProgramData).
     fn with_config_path(controller: Arc<dyn ChargeController>, config_path: PathBuf) -> Self {
         let config = load_config_at(&config_path);
-        let schedule_next_event_unix = schedule::next_event_unix_now(&config.schedule);
+        // Fresh state: the override is never persisted (PRD 5.3), so the
+        // initial arm always considers End candidates.
+        let schedule_next_event_unix = schedule::next_event_unix_now(&config.schedule, false);
         println!(
             "[engage-service::state] Initialized for {} ({}) [{}] with active limit {}%",
             controller.vendor_name(),

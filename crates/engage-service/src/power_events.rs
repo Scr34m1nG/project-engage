@@ -108,7 +108,8 @@ unsafe fn schedule_tick() {
         // and the one-shot timer share the exact event time — computed from
         // local midnight, never now+delta — so the display cannot drift a
         // minute early (M8e "NEXT 11:16") and the timer cannot fire early.
-        let next = schedule::next_event_unix(weekday, minutes, unix, &cfg);
+        let next =
+            schedule::next_event_unix(weekday, minutes, unix, &cfg, s.schedule_manual_override);
         s.schedule_next_event_unix = next.unwrap_or(0);
         (decision.apply_limit.is_some(), next.map(|e| (e - unix) * 1000))
     };
