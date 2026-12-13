@@ -426,6 +426,20 @@ impl IpcServer {
             return resp;
         }
 
+        // A manual limit may have cancelled a live window (state.rs already
+        // corrected the next-event epoch). Re-arm the one-shot timer to it
+        // now — idempotent tick — instead of letting the cancelled window's
+        // dead End timer keep counting down (M9f6).
+        {
+            let s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            if s.config.schedule.enabled {
+                crate::power_events::request_schedule_tick();
+            }
+        }
+
         let outcome = Self::await_reconcile(executor);
         let s = match state.lock() {
             Ok(guard) => guard,

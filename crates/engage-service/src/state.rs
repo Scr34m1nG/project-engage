@@ -148,6 +148,12 @@ impl ServiceState {
             self.schedule_manual_override = true;
             self.schedule_window_active = false;
             self.record_event("schedule window cancelled by manual limit".to_string());
+            // M9f6: recompute now, not on the next tick — the status epoch
+            // must stop pointing at the cancelled window's dead End the
+            // moment the override lands (the next Start is armed instead).
+            let (weekday, minutes, unix) = schedule::now_local();
+            self.schedule_next_event_unix =
+                self.next_event_unix_at(weekday, minutes, unix).unwrap_or(0);
         }
         self.config.active_limit = percent;
         self.config.previous_limit = percent;
@@ -295,6 +301,20 @@ impl ServiceState {
         } else {
             self.config.previous_limit
         }
+    }
+
+    /// The next armed schedule event's epoch for a fixed clock reading,
+    /// honoring the manual override. Pure — production passes
+    /// `schedule::now_local()`, tests pass a pinned reading — so the M9f6
+    /// recompute is unit-testable without the wall clock.
+    fn next_event_unix_at(&self, weekday: u8, minutes: u16, unix: u64) -> Option<u64> {
+        schedule::next_event_unix(
+            weekday,
+            minutes,
+            unix,
+            &self.config.schedule,
+            self.schedule_manual_override,
+        )
     }
 
     /// Thin test/compat wrapper: update fields, then decide.
@@ -480,6 +500,18 @@ mod tests {
             .join(format!("engage-m4a-{}-{}-{}", std::process::id(), n, tag));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Overnight 22:00 -> 07:00 daily, target 80, restore 100.
+    fn overnight_schedule() -> engage_ipc::ScheduleConfig {
+        engage_ipc::ScheduleConfig {
+            enabled: true,
+            start_minutes: 1320,
+            end_minutes: 420,
+            target_limit: 80,
+            restore_limit: 100,
+            days_mask: 0x7F,
+        }
     }
 
     const V1_CONFIG_JSON: &str =
@@ -942,6 +974,55 @@ mod tests {
 
         assert!(!s.schedule_window_active);
         assert!(!s.schedule_manual_override);
+    }
+
+    #[test]
+    fn next_event_unix_at_under_override_arms_the_next_start_not_the_dead_end() {
+        // M9f6: Monday 22:30, a manual SetLimit just cancelled the running
+        // 22:00->07:00 window. The armed epoch must be Tuesday 22:00 (the
+        // next Start), never Tuesday 07:00 (the cancelled window's End).
+        let mut s = test_state();
+        s.config.schedule = overnight_schedule();
+        s.schedule_manual_override = true;
+
+        // Monday 22:30:30 local; local midnight modeled as unix 0.
+        assert_eq!(
+            s.next_event_unix_at(0, 1350, 1350 * 60 + 30),
+            Some((1440 + 1320) * 60)
+        );
+
+        // Same reading without the override arms the window's End — the
+        // stale value the status used to report for the rest of the window.
+        s.schedule_manual_override = false;
+        assert_eq!(
+            s.next_event_unix_at(0, 1350, 1350 * 60 + 30),
+            Some((1440 + 420) * 60)
+        );
+    }
+
+    #[test]
+    fn set_limit_config_rearms_the_next_event_epoch_when_it_cancels_a_window() {
+        let mut s = test_state();
+        s.config.schedule = overnight_schedule();
+        s.schedule_window_active = true;
+        s.schedule_next_event_unix = 1; // stale epoch: the M9f6 symptom
+
+        let _ = s.set_limit_config(90);
+
+        assert!(s.schedule_manual_override);
+        assert!(!s.schedule_window_active);
+        assert_ne!(
+            s.schedule_next_event_unix, 1,
+            "the cancel branch must recompute the epoch"
+        );
+        // The status epoch is already corrected — equal to an override-aware
+        // computation from the same wall-clock minute, before any tick runs.
+        let (weekday, minutes, unix) = schedule::now_local();
+        assert_eq!(
+            s.schedule_next_event_unix,
+            schedule::next_event_unix(weekday, minutes, unix, &s.config.schedule, true)
+                .unwrap_or(0)
+        );
     }
 
     #[test]
