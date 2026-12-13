@@ -367,6 +367,13 @@ mod tests {
             health: None,
             diagnostics: None,
             schedule: None,
+            supports_custom_limit: false,
+            min_limit: 70,
+            max_limit: 90,
+            step: 10,
+            requested_limit: active_limit,
+            effective_limit: active_limit,
+            hardware_limit: None,
         }
     }
 

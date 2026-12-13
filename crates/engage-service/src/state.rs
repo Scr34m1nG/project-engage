@@ -132,9 +132,11 @@ impl ServiceState {
     }
 
     /// Record a user-requested limit in config only. The executor applies it.
+    /// FR-4: presets are always valid; custom values only when the controller
+    /// supports them (range/step checked against its capability).
     pub fn set_limit_config(&mut self, percent: u8) -> Result<(), String> {
-        if !is_valid_limit(percent) {
-            return Err(format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."));
+        if !is_valid_limit_for(self.controller.as_ref(), percent) {
+            return Err(limit_error_message(self.controller.as_ref(), percent));
         }
         self.cancel_drain_intent();
         self.bypass_latch = false;
@@ -303,6 +305,38 @@ impl ServiceState {
         self.update_power_fields(pct, plugged_in, charging);
         self.compute_action()
     }
+}
+
+/// Validates a requested limit (FR-4): the 70/80/90/100 presets are always
+/// valid; a custom value only when the controller supports it, within
+/// min..=max at `step` increments.
+pub fn is_valid_limit_for(controller: &dyn ChargeController, percent: u8) -> bool {
+    if is_valid_limit(percent) {
+        return true;
+    }
+    if !controller.supports_custom_limit() {
+        return false;
+    }
+    let min = controller.min_limit();
+    let max = controller.max_limit();
+    let step = controller.step();
+    percent >= min && percent <= max && (percent - min) % step == 0
+}
+
+/// The rejection message for an invalid limit, including the custom range
+/// hint when the controller supports custom thresholds.
+pub fn limit_error_message(controller: &dyn ChargeController, percent: u8) -> String {
+    let hint = if controller.supports_custom_limit() {
+        format!(
+            ", or {}–{} step {}",
+            controller.min_limit(),
+            controller.max_limit(),
+            controller.step()
+        )
+    } else {
+        String::new()
+    };
+    format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100{hint}.")
 }
 
 /// Charging decision for FixedToggleWithHysteresis hardware.
@@ -918,5 +952,81 @@ mod tests {
 
         assert_eq!(s.compute_action(), Some(PowerAction::SetCharging(true)));
         assert!(engage_hal::vendors::acer::care_mode_for(true, 80));
+    }
+
+    #[test]
+    fn custom_limit_validation_follows_the_controller_capability() {
+        let acer = engage_hal::vendors::acer::AcerController::new("Nitro AN515-45");
+        let asus = engage_hal::vendors::asus::AsusController::new("ROG Zephyrus G14");
+        let msi = engage_hal::vendors::msi::MsiController::new("MSI");
+        let thinkpad = engage_hal::vendors::lenovo::LenovoController::new("ThinkPad X1 Carbon");
+        let legion = engage_hal::vendors::lenovo::LenovoController::new("Legion 5");
+        let mock = engage_hal::vendors::mock::MockController::default();
+
+        // Presets are valid everywhere.
+        for p in [70u8, 80, 90, 100] {
+            assert!(is_valid_limit_for(&acer, p));
+            assert!(is_valid_limit_for(&asus, p));
+            assert!(is_valid_limit_for(&msi, p));
+            assert!(is_valid_limit_for(&thinkpad, p));
+            assert!(is_valid_limit_for(&legion, p));
+            assert!(is_valid_limit_for(&mock, p));
+        }
+
+        // Fixed controllers: presets only.
+        assert!(!is_valid_limit_for(&acer, 85));
+        assert!(!is_valid_limit_for(&legion, 85));
+        assert!(!is_valid_limit_for(&mock, 85));
+
+        // Custom-capable: in range at step increments.
+        assert!(is_valid_limit_for(&asus, 55));
+        assert!(is_valid_limit_for(&asus, 85));
+        assert!(is_valid_limit_for(&msi, 85));
+        assert!(is_valid_limit_for(&thinkpad, 85));
+        // Out of range, wrong step, below min.
+        assert!(!is_valid_limit_for(&asus, 51));
+        assert!(!is_valid_limit_for(&asus, 101));
+        assert!(!is_valid_limit_for(&asus, 57));
+        assert!(!is_valid_limit_for(&thinkpad, 49));
+    }
+
+    #[test]
+    fn limit_error_message_includes_the_custom_range_only_for_capable_controllers() {
+        let asus = engage_hal::vendors::asus::AsusController::new("ROG");
+        assert!(limit_error_message(&asus, 51).contains("50–100 step 5"));
+        let acer = engage_hal::vendors::acer::AcerController::new("Nitro");
+        let msg = limit_error_message(&acer, 85);
+        assert!(msg.contains("70, 80, 90, or 100"), "message: {msg}");
+        assert!(!msg.contains("step"), "fixed controllers get no custom hint: {msg}");
+    }
+
+    #[test]
+    fn set_limit_config_accepts_custom_55_for_capable_controller_and_persists() {
+        let dir = unique_test_dir("custom-limit");
+        let path = dir.join("config.json");
+        let mut s = ServiceState::with_config_path(
+            std::sync::Arc::new(engage_hal::vendors::asus::AsusController::new(
+                "ROG Zephyrus G14",
+            )),
+            path.clone(),
+        );
+
+        // 55 is not a preset but is a valid ASUS custom (50..=100 step 5).
+        assert!(s.set_limit_config(55).is_ok());
+        assert_eq!(s.config.active_limit, 55);
+        assert_eq!(s.config.previous_limit, 55);
+        assert!(s.limit_dirty);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("\"active_limit\": 55"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_limit_config_rejects_custom_for_fixed_controller() {
+        let mut s = test_state(); // Acer
+        let err = s.set_limit_config(85).unwrap_err();
+        assert!(err.contains("Invalid limit: 85%"), "message: {err}");
+        assert_eq!(s.config.active_limit, AppConfig::default().active_limit);
     }
 }

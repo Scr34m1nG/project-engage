@@ -73,6 +73,16 @@ impl ChargeController for AcerController {
         }
     }
 
+    /// Care-mode cap: anything below an explicit full charge is held at the
+    /// 80% EC ceiling (effective 100 only for one-shot / 100 target).
+    fn effective_limit_for(&self, requested: u8) -> u8 {
+        if requested >= 100 {
+            100
+        } else {
+            80
+        }
+    }
+
     fn set_charging_enabled(&self, enabled: bool) -> Result<(), String> {
         self.charging_enabled.store(enabled, Ordering::SeqCst);
         // F-05: resuming charge at a sub-100 target must KEEP care mode on
@@ -109,7 +119,8 @@ pub fn care_mode_for(charging_enabled: bool, limit: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::care_mode_for;
+    use super::{care_mode_for, AcerController};
+    use crate::traits::ChargeController;
 
     #[test]
     fn care_mode_mapping_keeps_the_80_ceiling_except_explicit_full_charge() {
@@ -117,5 +128,20 @@ mod tests {
         assert!(care_mode_for(true, 80), "F-05: resume at the 80 ceiling keeps care mode on");
         assert!(!care_mode_for(true, 100), "explicit full charge turns care mode off");
         assert!(care_mode_for(false, 100), "stop keeps care mode on");
+    }
+
+    #[test]
+    fn acer_is_fixed_toggle_with_80_cap_effective_limit() {
+        let c = AcerController::new("Nitro AN515-45");
+        assert!(!c.supports_custom_limit());
+        assert_eq!((c.min_limit(), c.max_limit(), c.step()), (70, 90, 10));
+        // Care-mode cap: anything below an explicit full charge is 80.
+        assert_eq!(c.effective_limit_for(70), 80);
+        assert_eq!(c.effective_limit_for(80), 80);
+        assert_eq!(c.effective_limit_for(85), 80);
+        assert_eq!(c.effective_limit_for(90), 80);
+        assert_eq!(c.effective_limit_for(100), 100);
+        // No firmware read-back path; never fabricated.
+        assert_eq!(c.read_limit(), None);
     }
 }

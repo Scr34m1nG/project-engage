@@ -6,10 +6,9 @@ use crate::hardware::HardwareExecutor;
 use crate::health::HealthCache;
 use crate::power_events::query_power_status;
 use crate::schedule;
-use crate::state::ServiceState;
+use crate::state::{ServiceState, is_valid_limit_for, limit_error_message};
 use engage_ipc::{
-    is_valid_limit, BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME, ScheduleConfig,
-    ScheduleStatus,
+    BatteryTelemetry, IpcRequest, IpcResponse, PIPE_NAME, ScheduleConfig, ScheduleStatus,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -310,7 +309,7 @@ impl IpcServer {
         state: &Arc<Mutex<ServiceState>>,
         health: &HealthCache,
     ) -> IpcResponse {
-        let (vendor, model, capability, config, events, last_error, last_apply_unix, cached_health) = {
+        let (vendor, model, capability, config, events, last_error, last_apply_unix, cached_health, caps) = {
             let s = match state.lock() {
                 Ok(guard) => guard,
                 Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
@@ -324,6 +323,7 @@ impl IpcServer {
                 s.last_error.clone(),
                 s.last_apply_unix,
                 health.cached(),
+                Self::capability_fields(&s),
             )
         };
         let service_log = diagnostics::last_log_lines_at(
@@ -359,6 +359,13 @@ impl IpcServer {
             health: cached_health,
             diagnostics: Some(snapshot),
             schedule: None,
+            supports_custom_limit: caps.0,
+            min_limit: caps.1,
+            max_limit: caps.2,
+            step: caps.3,
+            requested_limit: caps.4,
+            effective_limit: caps.5,
+            hardware_limit: caps.6,
         }
     }
 
@@ -376,10 +383,10 @@ impl IpcServer {
                 Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
             };
             let (pct, plugged, charging) = query_power_status();
-            if !is_valid_limit(percent) {
+            if !is_valid_limit_for(s.controller.as_ref(), percent) {
                 Some(Self::respond(
                     &s, pct, plugged, charging, None, false,
-                    format!("Invalid limit: {percent}%. Must be 70, 80, 90, or 100."),
+                    limit_error_message(s.controller.as_ref(), percent),
                     health,
                 ))
             } else {
@@ -484,6 +491,21 @@ impl IpcServer {
         rx.recv_timeout(HARDWARE_WAIT).ok()
     }
 
+    /// The FR-4 capability block for a state snapshot: controller capability
+    /// plus requested/effective limits and the firmware read-back.
+    fn capability_fields(s: &ServiceState) -> (bool, u8, u8, u8, u8, u8, Option<u8>) {
+        let requested = s.config.active_limit;
+        (
+            s.controller.supports_custom_limit(),
+            s.controller.min_limit(),
+            s.controller.max_limit(),
+            s.controller.step(),
+            requested,
+            s.controller.effective_limit_for(requested),
+            s.controller.read_limit(),
+        )
+    }
+
     /// Single place that builds a reply, so every field reports real service state.
     fn respond(
         s: &ServiceState,
@@ -495,6 +517,7 @@ impl IpcServer {
         message: String,
         health: &HealthCache,
     ) -> IpcResponse {
+        let caps = Self::capability_fields(s);
         IpcResponse {
             success,
             vendor: s.controller.vendor_name().to_string(),
@@ -520,6 +543,13 @@ impl IpcServer {
                 next_event_unix: s.schedule_next_event_unix,
                 config: s.config.schedule,
             }),
+            supports_custom_limit: caps.0,
+            min_limit: caps.1,
+            max_limit: caps.2,
+            step: caps.3,
+            requested_limit: caps.4,
+            effective_limit: caps.5,
+            hardware_limit: caps.6,
         }
     }
 }
@@ -593,5 +623,79 @@ mod tests {
         assert_eq!(status.target_limit, 90);
         assert_eq!(status.next_event_unix, 1_800_000_000);
         assert_eq!(status.config, schedule);
+    }
+
+    #[test]
+    fn respond_fills_the_custom_threshold_capability_fields() {
+        use crate::health::HealthCache;
+        use crate::state::ServiceState;
+        use engage_hal::traits::ChargeController;
+        use engage_hal::vendors::{acer::AcerController, asus::AsusController};
+        use engage_ipc::AppConfig;
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        fn literal(controller: Arc<dyn ChargeController>, config: AppConfig) -> ServiceState {
+            ServiceState {
+                controller,
+                config,
+                config_path: PathBuf::new(),
+                last_battery_pct: 0,
+                is_plugged_in: false,
+                is_charging: false,
+                prev_plugged_in: false,
+                bypass_latch: false,
+                drain_active: false,
+                drain_stop_pending: 0,
+                limit_dirty: false,
+                last_error: None,
+                last_apply_unix: 0,
+                events: VecDeque::new(),
+                schedule_window_active: false,
+                schedule_manual_override: false,
+                schedule_next_event_unix: 0,
+            }
+        }
+
+        let health = HealthCache::empty_for_tests();
+
+        // ASUS: custom-capable, 50..=100 step 5.
+        let state = literal(
+            Arc::new(AsusController::new("ROG Zephyrus G14")),
+            AppConfig::default(),
+        );
+        let resp = super::IpcServer::respond(
+            &state, 78, true, false, None, true, "Status OK".to_string(), &health,
+        );
+        assert!(resp.supports_custom_limit);
+        assert_eq!((resp.min_limit, resp.max_limit, resp.step), (50, 100, 5));
+        assert_eq!(resp.requested_limit, 80);
+        assert_eq!(resp.effective_limit, 80);
+        assert_eq!(resp.hardware_limit, None, "no speculative read-back");
+        assert_eq!(resp.active_limit, 80, "compat field stays the requested limit");
+
+        // A custom 55 passes through as the effective limit, no read-back claim.
+        let mut custom = AppConfig::default();
+        custom.active_limit = 55;
+        let state = literal(Arc::new(AsusController::new("ROG")), custom);
+        let resp = super::IpcServer::respond(
+            &state, 78, true, false, None, true, "Status OK".to_string(), &health,
+        );
+        assert_eq!(resp.requested_limit, 55);
+        assert_eq!(resp.effective_limit, 55);
+        assert_eq!(resp.hardware_limit, None);
+
+        // Acer: fixed toggle, no custom, effective capped at 80 below 100.
+        let state = literal(
+            Arc::new(AcerController::new("Nitro AN515-45")),
+            AppConfig::default(),
+        );
+        let resp = super::IpcServer::respond(
+            &state, 78, true, false, None, true, "Status OK".to_string(), &health,
+        );
+        assert!(!resp.supports_custom_limit);
+        assert_eq!((resp.min_limit, resp.max_limit, resp.step), (70, 90, 10));
+        assert_eq!(resp.effective_limit, 80);
     }
 }

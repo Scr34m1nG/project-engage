@@ -102,6 +102,24 @@ pub struct IpcResponse {
     /// Daily schedule status; `None` only on error replies.
     #[serde(default)]
     pub schedule: Option<ScheduleStatus>,
+    /// FR-4 custom threshold capability block. `active_limit` stays the
+    /// requested limit for older clients; `requested_limit`/`effective_limit`
+    /// expose the PRD 5.2 distinction, and `hardware_limit` is the firmware
+    /// read-back (`None` when the hardware has none — never fabricated).
+    #[serde(default)]
+    pub supports_custom_limit: bool,
+    #[serde(default = "default_min_limit")]
+    pub min_limit: u8,
+    #[serde(default = "default_max_limit")]
+    pub max_limit: u8,
+    #[serde(default = "default_step")]
+    pub step: u8,
+    #[serde(default)]
+    pub requested_limit: u8,
+    #[serde(default)]
+    pub effective_limit: u8,
+    #[serde(default)]
+    pub hardware_limit: Option<u8>,
 }
 
 impl IpcResponse {
@@ -137,6 +155,13 @@ impl IpcResponse {
             health: None,
             diagnostics: None,
             schedule: None,
+            supports_custom_limit: false,
+            min_limit: 70,
+            max_limit: 90,
+            step: 10,
+            requested_limit: 0,
+            effective_limit: 0,
+            hardware_limit: None,
         }
     }
 }
@@ -229,6 +254,18 @@ fn default_config_version() -> u32 {
     CONFIG_VERSION
 }
 
+fn default_min_limit() -> u8 {
+    70
+}
+
+fn default_max_limit() -> u8 {
+    90
+}
+
+fn default_step() -> u8 {
+    10
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -309,11 +346,32 @@ mod tests {
             health: None,
             diagnostics: None,
             schedule: None,
+            supports_custom_limit: false,
+            min_limit: 70,
+            max_limit: 90,
+            step: 10,
+            requested_limit: 80,
+            effective_limit: 80,
+            hardware_limit: None,
         };
         let json_line = res.to_json_line().unwrap();
         assert!(json_line.ends_with('\n'));
         let parsed = IpcResponse::from_json_line(&json_line).unwrap();
         assert_eq!(res, parsed);
+    }
+
+    #[test]
+    fn test_response_without_capability_fields_parses_with_defaults() {
+        // Old payload (v1 or pre-FR-4 v2): the capability block defaults.
+        let json = r#"{"success":true,"vendor":"ACER","model":"X","capability":"Y","active_limit":80,"previous_limit":80,"one_shot_active":false,"battery_percent":79,"is_plugged_in":true,"is_charging":false,"message":"OK"}"#;
+        let res = IpcResponse::from_json_line(json).unwrap();
+        assert!(!res.supports_custom_limit);
+        assert_eq!(res.min_limit, 70);
+        assert_eq!(res.max_limit, 90);
+        assert_eq!(res.step, 10);
+        assert_eq!(res.requested_limit, 0);
+        assert_eq!(res.effective_limit, 0);
+        assert_eq!(res.hardware_limit, None);
     }
 
     #[test]
@@ -445,6 +503,10 @@ mod tests {
         assert_eq!(res.last_apply_unix, 0);
         assert!(res.health.is_none());
         assert!(res.diagnostics.is_none());
+        assert!(!res.supports_custom_limit);
+        assert_eq!((res.min_limit, res.max_limit, res.step), (70, 90, 10));
+        assert_eq!((res.requested_limit, res.effective_limit), (0, 0));
+        assert_eq!(res.hardware_limit, None);
     }
 
     #[test]

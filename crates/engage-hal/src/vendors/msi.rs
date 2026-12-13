@@ -76,4 +76,36 @@ impl ChargeController for MsiController {
             Ok(())
         }
     }
+
+    fn supports_custom_limit(&self) -> bool {
+        true
+    }
+
+    fn min_limit(&self) -> u8 {
+        50
+    }
+
+    fn max_limit(&self) -> u8 {
+        100
+    }
+
+    fn step(&self) -> u8 {
+        5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MsiController;
+    use crate::traits::ChargeController;
+
+    #[test]
+    fn msi_supports_custom_50_to_100_step_5_with_passthrough_effective() {
+        let c = MsiController::new("MSI");
+        assert!(c.supports_custom_limit());
+        assert_eq!((c.min_limit(), c.max_limit(), c.step()), (50, 100, 5));
+        assert_eq!(c.effective_limit_for(55), 55);
+        assert_eq!(c.effective_limit_for(85), 85);
+        assert_eq!(c.read_limit(), None);
+    }
 }

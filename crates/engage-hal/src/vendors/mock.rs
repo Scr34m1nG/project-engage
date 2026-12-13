@@ -83,4 +83,14 @@ mod tests {
         mock.set_charging_enabled(false).unwrap();
         assert!(!mock.is_charging_enabled());
     }
+
+    #[test]
+    fn mock_is_fixed_toggle_with_passthrough_effective() {
+        let mock = MockController::default();
+        assert!(!mock.supports_custom_limit());
+        assert_eq!((mock.min_limit(), mock.max_limit(), mock.step()), (70, 90, 10));
+        assert_eq!(mock.effective_limit_for(55), 55);
+        assert_eq!(mock.effective_limit_for(100), 100);
+        assert_eq!(mock.read_limit(), None);
+    }
 }

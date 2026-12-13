@@ -121,4 +121,70 @@ impl ChargeController for LenovoController {
             self.set_conservation_mode(conservation_on)
         }
     }
+
+    fn supports_custom_limit(&self) -> bool {
+        self.is_thinkpad
+    }
+
+    fn min_limit(&self) -> u8 {
+        if self.is_thinkpad {
+            50
+        } else {
+            70
+        }
+    }
+
+    fn max_limit(&self) -> u8 {
+        if self.is_thinkpad {
+            100
+        } else {
+            90
+        }
+    }
+
+    fn step(&self) -> u8 {
+        if self.is_thinkpad {
+            5
+        } else {
+            10
+        }
+    }
+
+    /// ThinkPad reports the requested threshold; Legion/IdeaPad conservation
+    /// mode is a fixed 80% ceiling (100 only for an explicit full charge).
+    fn effective_limit_for(&self, requested: u8) -> u8 {
+        if self.is_thinkpad {
+            requested
+        } else if requested >= 100 {
+            100
+        } else {
+            80
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LenovoController;
+    use crate::traits::ChargeController;
+
+    #[test]
+    fn thinkpad_supports_custom_50_to_100_step_5() {
+        let c = LenovoController::new("ThinkPad X1 Carbon");
+        assert!(c.supports_custom_limit());
+        assert_eq!((c.min_limit(), c.max_limit(), c.step()), (50, 100, 5));
+        assert_eq!(c.effective_limit_for(85), 85);
+        assert_eq!(c.read_limit(), None);
+    }
+
+    #[test]
+    fn legion_ideapad_is_fixed_80_cap() {
+        let c = LenovoController::new("Legion 5");
+        assert!(!c.supports_custom_limit());
+        assert_eq!((c.min_limit(), c.max_limit(), c.step()), (70, 90, 10));
+        assert_eq!(c.effective_limit_for(70), 80);
+        assert_eq!(c.effective_limit_for(85), 80);
+        assert_eq!(c.effective_limit_for(100), 100);
+        assert_eq!(c.read_limit(), None);
+    }
 }

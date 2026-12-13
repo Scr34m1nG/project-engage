@@ -54,4 +54,40 @@ pub trait ChargeController: Send + Sync {
     fn stop_drain_to_threshold(&self) -> Result<(), String> {
         Err("drain to threshold not supported by this controller".to_string())
     }
+
+    // ---- FR-4 custom threshold capability (derived status only) ----
+
+    /// Whether the EC accepts arbitrary custom limits. The 70/80/90/100
+    /// presets are always valid; default: fixed presets only.
+    fn supports_custom_limit(&self) -> bool {
+        false
+    }
+
+    /// Lowest custom limit the EC accepts.
+    fn min_limit(&self) -> u8 {
+        70
+    }
+
+    /// Highest custom limit the EC accepts.
+    fn max_limit(&self) -> u8 {
+        90
+    }
+
+    /// Custom limit granularity.
+    fn step(&self) -> u8 {
+        10
+    }
+
+    /// What the controller believes it applied for a requested value (the
+    /// ASUS DEVS mapping; the Acer/Legion 80% care-mode cap). Default:
+    /// pass-through. Derived from the request — not a firmware read.
+    fn effective_limit_for(&self, requested: u8) -> u8 {
+        requested
+    }
+
+    /// Firmware read-back of the actually-applied limit. `None` when the
+    /// hardware exposes no read-back path — never fabricated.
+    fn read_limit(&self) -> Option<u8> {
+        None
+    }
 }
