@@ -18,7 +18,9 @@ use flyout::model;
 use flyout::{schedule_dialog_hwnd, FlyoutWindow};
 use platform::spawn::hidden_command;
 use std::env;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -65,6 +67,10 @@ const SECOND_INSTANCE_RETRY_MS: u64 = 40;
 
 static mut APP_INSTANCE: windows::Win32::Foundation::HMODULE =
     windows::Win32::Foundation::HMODULE(std::ptr::null_mut());
+
+/// The one HICON this process owns, created on the first add and reused for
+/// every `TaskbarCreated` re-add, so Explorer restarts cannot leak handles.
+static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 /// Rotate an oversized log to `<name>.1` (overwriting the old backup; max
 /// one backup) before appending. Bounded growth, no new crate.
@@ -388,8 +394,21 @@ unsafe fn create_tray_icon(instance: windows::Win32::Foundation::HMODULE) -> HIC
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND) -> Result<(), windows::core::Error> {
+/// The tray icon, created at most once per process. Deliberately never
+/// destroyed: the `IDI_APPLICATION` fallback is a shared system icon, and the
+/// icon outlives every tray re-add anyway.
+unsafe fn tray_icon() -> HICON {
+    let cached = TRAY_ICON_HANDLE.load(Ordering::Acquire);
+    if cached != 0 {
+        return HICON(cached as *mut c_void);
+    }
     let icon = create_tray_icon(APP_INSTANCE);
+    TRAY_ICON_HANDLE.store(icon.0 as isize, Ordering::Release);
+    icon
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> Result<(), windows::core::Error> {
+    let icon = tray_icon();
 
     let mut nid = NOTIFYICONDATAW::default();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
