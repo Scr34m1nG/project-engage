@@ -6,6 +6,8 @@ description = "Project Engage - Hardware Abstraction Layer & SMBIOS Detection"
 
 [dependencies]
 winreg = "0.52"
+engage-ipc = { path = "../engage-ipc" }
+serde_json = "1.0"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_SystemInformation",

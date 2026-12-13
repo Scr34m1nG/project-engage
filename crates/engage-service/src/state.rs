@@ -579,6 +579,7 @@ mod tests {
             one_shot_active: false,
             drain_to_threshold: false,
             schedule: Default::default(),
+            experimental_vendors: false,
         };
         assert!(save_config_file_at(&path, &cfg).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -1028,5 +1029,89 @@ mod tests {
         let err = s.set_limit_config(85).unwrap_err();
         assert!(err.contains("Invalid limit: 85%"), "message: {err}");
         assert_eq!(s.config.active_limit, AppConfig::default().active_limit);
+    }
+
+    /// FR-7 tier: an Experimental controller behaves like a non-hysteresis
+    /// controller — no drain, no bypass latch, no charging toggles, even when
+    /// the battery sits above the limit while plugged.
+    struct ExperimentalController {
+        hardware_calls: AtomicU32,
+    }
+
+    impl ChargeController for ExperimentalController {
+        fn vendor_name(&self) -> &'static str {
+            "Dell"
+        }
+        fn model_name(&self) -> &str {
+            "XPS 15 9530"
+        }
+        fn capability_tier(&self) -> CapabilityTier {
+            CapabilityTier::Experimental
+        }
+        fn apply_limit(&self, _target_percent: u8) -> Result<(), String> {
+            self.hardware_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_charging_enabled(&self, _enabled: bool) -> Result<(), String> {
+            self.hardware_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_drain_to_threshold(&self) -> bool {
+            // Even a controller that could drain must not enter drain logic.
+            true
+        }
+        fn start_drain_to_threshold(&self) -> Result<(), String> {
+            self.hardware_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_drain_to_threshold(&self) -> Result<(), String> {
+            self.hardware_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn experimental_tier_never_enters_hysteresis_or_drain_logic() {
+        let controller = Arc::new(ExperimentalController {
+            hardware_calls: AtomicU32::new(0),
+        });
+        let mut s = ServiceState {
+            controller: controller.clone(),
+            config: AppConfig::default(),
+            config_path: unique_test_dir("experimental").join("config.json"),
+            last_battery_pct: 0,
+            is_plugged_in: false,
+            is_charging: false,
+            prev_plugged_in: false,
+            bypass_latch: false,
+            drain_active: false,
+            drain_stop_pending: 0,
+            limit_dirty: false,
+            last_error: None,
+            last_apply_unix: 0,
+            events: VecDeque::new(),
+            schedule_window_active: false,
+            schedule_manual_override: false,
+            schedule_next_event_unix: 0,
+        };
+
+        // 95% idle above the 80% limit while plugged: a FixedToggle controller
+        // would latch bypass or start a drain here. Experimental must not.
+        s.config.active_limit = 80;
+        s.update_power_fields(95, true, false);
+        assert_eq!(s.compute_action(), None);
+        assert!(!s.drain_active);
+        assert_eq!(s.drain_stop_pending, 0);
+        assert!(!s.bypass_latch);
+        assert_eq!(controller.hardware_calls.load(Ordering::SeqCst), 0);
+
+        // Still no hardware on later updates while above the limit.
+        s.update_power_fields(96, true, false);
+        assert_eq!(s.compute_action(), None);
+        assert_eq!(controller.hardware_calls.load(Ordering::SeqCst), 0);
+
+        // Presets remain valid; custom limits are refused (no custom limit).
+        assert!(is_valid_limit_for(controller.as_ref(), 80));
+        assert!(!is_valid_limit_for(controller.as_ref(), 85));
     }
 }

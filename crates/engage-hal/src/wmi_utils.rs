@@ -131,6 +131,37 @@ impl WmiConnection {
         }
     }
 
+    /// Whether a class exists and is queryable in the connected namespace:
+    /// the WQL query itself must succeed. A valid-but-empty class is still
+    /// queryable (zero instances is a legitimate result); a missing class
+    /// fails at `ExecQuery` or at the first `Next`. Read-only — used by the
+    /// FR-7 experimental vendor probes.
+    pub fn query_class_exists(&self, class_name: &str) -> Result<(), String> {
+        unsafe {
+            let flags = WBEM_GENERIC_FLAG_TYPE(
+                WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+            );
+            let query = format!("SELECT * FROM {class_name}");
+            let enumerator = self
+                .svc()?
+                .ExecQuery(
+                    &BSTR::from("WQL"),
+                    &BSTR::from(query),
+                    flags,
+                    None,
+                )
+                .map_err(|e| format!("ExecQuery({class_name}) failed: {e}"))?;
+
+            let mut objects = [None::<IWbemClassObject>];
+            let mut returned = 0u32;
+            enumerator
+                .Next(2000, &mut objects, &mut returned)
+                .ok()
+                .map_err(|e| format!("{class_name} enumeration failed: {e}"))?;
+            Ok(())
+        }
+    }
+
     /// Reads one u32 property. A missing property, a null/empty variant, or
     /// a failed read is `None` — never 0 (a real 0 reads as `Some(0)`).
     fn read_opt_u32(object: &IWbemClassObject, name: &str) -> Option<u32> {

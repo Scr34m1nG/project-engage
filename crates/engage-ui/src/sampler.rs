@@ -374,6 +374,7 @@ mod tests {
             requested_limit: active_limit,
             effective_limit: active_limit,
             hardware_limit: None,
+            experimental_vendors: false,
         }
     }
 

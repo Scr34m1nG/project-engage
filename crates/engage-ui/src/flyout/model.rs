@@ -621,6 +621,7 @@ mod tests {
             requested_limit: 80,
             effective_limit: 80,
             hardware_limit: None,
+            experimental_vendors: false,
         }
     }
 

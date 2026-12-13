@@ -35,6 +35,11 @@ pub enum IpcRequest {
     GetHealth,
     GetDiagnostics,
     SetSchedule { config: ScheduleConfig },
+    /// Q-10: runtime toggle of the experimental vendor gate. Persists the
+    /// flag only; the controller is NOT re-detected or swapped at runtime
+    /// (the executor owns the controller handle), so a service restart is
+    /// required for the toggle to take effect.
+    SetExperimentalVendors { enabled: bool },
 }
 
 impl IpcRequest {
@@ -120,6 +125,10 @@ pub struct IpcResponse {
     pub effective_limit: u8,
     #[serde(default)]
     pub hardware_limit: Option<u8>,
+    /// Whether the experimental vendor gate is enabled in the saved config.
+    /// `#[serde(default)]` keeps old payloads parsing as `false`.
+    #[serde(default)]
+    pub experimental_vendors: bool,
 }
 
 impl IpcResponse {
@@ -162,6 +171,7 @@ impl IpcResponse {
             requested_limit: 0,
             effective_limit: 0,
             hardware_limit: None,
+            experimental_vendors: false,
         }
     }
 }
@@ -241,6 +251,12 @@ pub struct AppConfig {
     /// disabled default).
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    /// FR-7 / Q-10: enable experimental vendor candidates (Dell, HP,
+    /// Huawei/Honor, Xiaomi/Redmi). Code + read-only probe only — their
+    /// write paths are not verified and every write is refused. Default off;
+    /// a restart is required because the controller is detected at startup.
+    #[serde(default)]
+    pub experimental_vendors: bool,
 }
 
 /// Current config schema version (v2.0).
@@ -275,6 +291,7 @@ impl Default for AppConfig {
             one_shot_active: false,
             drain_to_threshold: true,
             schedule: ScheduleConfig::default(),
+            experimental_vendors: false,
         }
     }
 }
@@ -353,6 +370,7 @@ mod tests {
             requested_limit: 80,
             effective_limit: 80,
             hardware_limit: None,
+            experimental_vendors: false,
         };
         let json_line = res.to_json_line().unwrap();
         assert!(json_line.ends_with('\n'));
@@ -453,6 +471,7 @@ mod tests {
             one_shot_active: true,
             drain_to_threshold: false,
             schedule: ScheduleConfig::default(),
+            experimental_vendors: false,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
@@ -594,5 +613,52 @@ mod tests {
         assert_eq!(status.config.target_limit, 80);
         assert_eq!(status.config.restore_limit, 100);
         assert_eq!(status.config.days_mask, 0x7F);
+    }
+
+    #[test]
+    fn test_config_default_experimental_vendors_off() {
+        assert!(!AppConfig::default().experimental_vendors);
+    }
+
+    #[test]
+    fn test_config_experimental_vendors_roundtrip_when_present() {
+        let mut cfg = AppConfig::default();
+        cfg.experimental_vendors = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"experimental_vendors\":true"));
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.experimental_vendors);
+    }
+
+    #[test]
+    fn test_config_without_experimental_vendors_key_parses_false() {
+        // v2 file written before the experimental flag existed.
+        let json = r#"{"config_version":2,"active_limit":80,"previous_limit":80,"one_shot_active":false,"drain_to_threshold":true}"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert!(!cfg.experimental_vendors);
+    }
+
+    #[test]
+    fn test_response_without_experimental_vendors_parses_default_false() {
+        // Old payload (written before the flag was added to IpcResponse).
+        let json = r#"{"success":true,"vendor":"ACER","model":"X","capability":"Y","active_limit":80,"previous_limit":80,"one_shot_active":false,"battery_percent":79,"is_plugged_in":true,"is_charging":false,"message":"OK"}"#;
+        let res = IpcResponse::from_json_line(json).unwrap();
+        assert!(!res.experimental_vendors);
+    }
+
+    #[test]
+    fn test_error_response_experimental_vendors_defaults_false() {
+        assert!(!IpcResponse::error("boom").experimental_vendors);
+    }
+
+    #[test]
+    fn test_set_experimental_vendors_request_roundtrip() {
+        for enabled in [false, true] {
+            let req = IpcRequest::SetExperimentalVendors { enabled };
+            let json = req.to_json_line().unwrap();
+            assert!(json.contains("\"type\":\"SetExperimentalVendors\""));
+            let parsed = IpcRequest::from_json_line(&json).unwrap();
+            assert_eq!(parsed, req);
+        }
     }
 }

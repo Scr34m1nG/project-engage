@@ -8,7 +8,7 @@ pub mod power_events;
 pub mod schedule;
 pub mod state;
 
-use engage_hal::detector::detect_controller;
+use engage_hal::detector::detect_controller_with_flag;
 use engage_hal::traits::ChargeController;
 use hardware::HardwareExecutor;
 use ipc_server::IpcServer;
@@ -176,8 +176,24 @@ pub fn run_service() -> Result<(), windows_service::Error> {
 }
 
 pub fn run_engine() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Detect hardware controller via SMBIOS Registry (< 0.1 ms)
-    let controller = detect_controller();
+    // 0. Config before detection (FR-7.1): the experimental-vendor gate comes
+    // from the same config path/schema the service state uses. A missing or
+    // corrupt file parses as the default (flag off), and this is a local file
+    // read — startup can never hang here (FR-2).
+    let config = ServiceState::load_config();
+    println!(
+        "[engage-service] Experimental vendors: {}",
+        if config.experimental_vendors {
+            "ON"
+        } else {
+            "OFF"
+        }
+    );
+
+    // 1. Detect hardware controller via SMBIOS Registry (< 0.1 ms). With the
+    // gate on, vendor probes run read-only and bounded by PROBE_TIMEOUT
+    // (FR-7.3); a hung or failing probe falls back to the Mock controller.
+    let controller = detect_controller_with_flag(config.experimental_vendors);
     println!(
         "[engage-service] Hardware detected: {} - {} (Tier: {})",
         controller.vendor_name(),

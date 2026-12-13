@@ -239,6 +239,9 @@ impl IpcServer {
                 Self::change_one_shot(state, executor, enabled, health)
             }
             IpcRequest::SetSchedule { config } => Self::change_schedule(state, config, health),
+            IpcRequest::SetExperimentalVendors { enabled } => {
+                Self::change_experimental_vendors(state, enabled, health)
+            }
         }
     }
 
@@ -366,6 +369,7 @@ impl IpcServer {
             requested_limit: caps.4,
             effective_limit: caps.5,
             hardware_limit: caps.6,
+            experimental_vendors: config.experimental_vendors,
         }
     }
 
@@ -480,6 +484,47 @@ impl IpcServer {
         }
     }
 
+    /// Q-10 runtime toggle of the experimental vendor gate. Persists through
+    /// the existing atomic config save path. Deliberately does NOT re-detect
+    /// or swap the controller: the executor owns the controller handle (the
+    /// TLA+-modeled protocol), so the flag takes effect on the next restart.
+    fn change_experimental_vendors(
+        state: &Arc<Mutex<ServiceState>>,
+        enabled: bool,
+        health: &HealthCache,
+    ) -> IpcResponse {
+        let (success, message) = {
+            let mut s = match state.lock() {
+                Ok(guard) => guard,
+                Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+            };
+            s.config.experimental_vendors = enabled;
+            s.record_event(if enabled {
+                "experimental vendors enabled".to_string()
+            } else {
+                "experimental vendors disabled".to_string()
+            });
+            match s.save_config() {
+                Ok(()) => (
+                    true,
+                    if enabled {
+                        "EXPERIMENTAL VENDORS: ON — SERVICE RESTART REQUIRED".to_string()
+                    } else {
+                        "EXPERIMENTAL VENDORS: OFF — SERVICE RESTART REQUIRED".to_string()
+                    },
+                ),
+                Err(e) => (false, format!("Failed to save config: {e}")),
+            }
+        };
+
+        let s = match state.lock() {
+            Ok(guard) => guard,
+            Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
+        };
+        let (pct, plugged, charging) = query_power_status();
+        Self::respond(&s, pct, plugged, charging, None, success, message, health)
+    }
+
     /// Hands the request to the hardware executor and waits at most
     /// HARDWARE_WAIT. The state lock is not held during any of this.
     /// `None` means the apply did not confirm within the bound.
@@ -550,6 +595,7 @@ impl IpcServer {
             requested_limit: caps.4,
             effective_limit: caps.5,
             hardware_limit: caps.6,
+            experimental_vendors: s.config.experimental_vendors,
         }
     }
 }
@@ -557,6 +603,12 @@ impl IpcServer {
 #[cfg(test)]
 mod tests {
     use super::PIPE_SECURITY_DESCRIPTOR_SDDL;
+    use crate::state::ServiceState;
+    use engage_ipc::AppConfig;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn pipe_sddl_grants_interactive_users_read_write() {
@@ -697,5 +749,152 @@ mod tests {
         assert!(!resp.supports_custom_limit);
         assert_eq!((resp.min_limit, resp.max_limit, resp.step), (70, 90, 10));
         assert_eq!(resp.effective_limit, 80);
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join(format!("engage-m9c-{}-{}-{}", std::process::id(), n, tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// ServiceState with a pinned temp config path and a Mock controller.
+    fn test_state(config: AppConfig, path: PathBuf) -> Arc<Mutex<ServiceState>> {
+        Arc::new(Mutex::new(ServiceState {
+            controller: Arc::new(engage_hal::vendors::MockController::default()),
+            config,
+            config_path: path,
+            last_battery_pct: 0,
+            is_plugged_in: false,
+            is_charging: false,
+            prev_plugged_in: false,
+            bypass_latch: false,
+            drain_active: false,
+            drain_stop_pending: 0,
+            limit_dirty: false,
+            last_error: None,
+            last_apply_unix: 0,
+            events: VecDeque::new(),
+            schedule_window_active: false,
+            schedule_manual_override: false,
+            schedule_next_event_unix: 0,
+        }))
+    }
+
+    #[test]
+    fn set_experimental_vendors_toggles_persists_and_requires_restart() {
+        use crate::hardware::HardwareExecutor;
+        use crate::health::HealthCache;
+        use engage_ipc::IpcRequest;
+
+        let dir = unique_test_dir("experimental-toggle");
+        let path = dir.join("config.json");
+        let state = test_state(AppConfig::default(), path.clone());
+        // The executor owns the controller handle; the toggle must not touch it.
+        let executor = HardwareExecutor::spawn(
+            state.clone(),
+            Arc::new(engage_hal::vendors::MockController::default()),
+        );
+        let health = HealthCache::empty_for_tests();
+
+        // ON through the real dispatch (covers the serde command shape).
+        let req = IpcRequest::SetExperimentalVendors { enabled: true }
+            .to_json_line()
+            .unwrap();
+        let resp = super::IpcServer::dispatch_request(&req, &state, &executor, &health);
+        assert!(resp.success, "ON reply must succeed: {}", resp.message);
+        assert_eq!(
+            resp.message, "EXPERIMENTAL VENDORS: ON — SERVICE RESTART REQUIRED"
+        );
+        assert!(resp.experimental_vendors);
+
+        // Persisted through the atomic save path.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("\"experimental_vendors\": true"),
+            "config on disk: {on_disk}"
+        );
+        assert!(state.lock().unwrap().config.experimental_vendors);
+
+        // The controller was NOT swapped or re-detected at runtime.
+        assert_eq!(
+            state.lock().unwrap().controller.vendor_name(),
+            "Mock/Simulator"
+        );
+
+        // OFF round trip.
+        let req = IpcRequest::SetExperimentalVendors { enabled: false }
+            .to_json_line()
+            .unwrap();
+        let resp = super::IpcServer::dispatch_request(&req, &state, &executor, &health);
+        assert!(resp.success, "OFF reply must succeed: {}", resp.message);
+        assert_eq!(
+            resp.message, "EXPERIMENTAL VENDORS: OFF — SERVICE RESTART REQUIRED"
+        );
+        assert!(!resp.experimental_vendors);
+        assert!(!state.lock().unwrap().config.experimental_vendors);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("\"experimental_vendors\": false"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn respond_carries_the_experimental_vendors_flag_from_config() {
+        use crate::health::HealthCache;
+
+        let mut config = AppConfig::default();
+        config.experimental_vendors = true;
+        let state = test_state(config, PathBuf::new());
+        let health = HealthCache::empty_for_tests();
+
+        let resp = super::IpcServer::respond(
+            &state.lock().unwrap(),
+            78,
+            true,
+            false,
+            None,
+            true,
+            "Status OK".to_string(),
+            &health,
+        );
+        assert!(resp.experimental_vendors);
+
+        // And the disabled default on a fresh config.
+        let state = test_state(AppConfig::default(), PathBuf::new());
+        let resp = super::IpcServer::respond(
+            &state.lock().unwrap(),
+            78,
+            true,
+            false,
+            None,
+            true,
+            "Status OK".to_string(),
+            &health,
+        );
+        assert!(!resp.experimental_vendors);
+    }
+
+    #[test]
+    fn diagnostics_reports_the_experimental_vendors_flag() {
+        use crate::health::HealthCache;
+
+        let mut config = AppConfig::default();
+        config.experimental_vendors = true;
+        let state = test_state(config, PathBuf::new());
+        let health = HealthCache::empty_for_tests();
+
+        let resp = super::IpcServer::build_diagnostics(&state, &health);
+        assert!(resp.success);
+        assert!(resp.experimental_vendors);
+        // The serialized config inside the snapshot carries the flag too.
+        let snapshot = resp.diagnostics.expect("diagnostics snapshot");
+        assert!(
+            snapshot.config_json.contains("\"experimental_vendors\":true"),
+            "config_json: {}",
+            snapshot.config_json
+        );
     }
 }

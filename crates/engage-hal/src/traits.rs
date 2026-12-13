@@ -7,6 +7,10 @@ pub enum CapabilityTier {
     /// Hardware EC only supports fixed threshold or on/off toggle;
     /// requires dynamic event-driven hysteresis (e.g. stop at target %, resume at target - 5%)
     FixedToggleWithHysteresis,
+    /// FR-7 experimental vendor candidates (Dell, HP, Huawei/Honor,
+    /// Xiaomi/Redmi): detection + read-only probe succeeded, but the write
+    /// path is not hardware-verified, so every write is refused.
+    Experimental,
     /// Simulation mode when running on unsupported hardware, desktop PC, or in tests/VMs
     Simulated,
 }
@@ -16,6 +20,7 @@ impl std::fmt::Display for CapabilityTier {
         match self {
             CapabilityTier::NativeVariableLimit => write!(f, "NativeVariableLimit"),
             CapabilityTier::FixedToggleWithHysteresis => write!(f, "FixedToggleWithHysteresis"),
+            CapabilityTier::Experimental => write!(f, "Experimental"),
             CapabilityTier::Simulated => write!(f, "Simulated"),
         }
     }
@@ -89,5 +94,15 @@ pub trait ChargeController: Send + Sync {
     /// hardware exposes no read-back path — never fabricated.
     fn read_limit(&self) -> Option<u8> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experimental_tier_displays_its_name() {
+        assert_eq!(CapabilityTier::Experimental.to_string(), "Experimental");
     }
 }
