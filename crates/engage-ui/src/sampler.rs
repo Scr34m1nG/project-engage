@@ -428,6 +428,7 @@ mod tests {
             config_json: r#"{"active_limit":80}"#.to_string(),
             events: vec!["limit applied 80%".to_string()],
             service_log: vec!["service started".to_string()],
+            telemetry: None,
         };
         let text = format_diagnostics(&snapshot, "2026-12-12 09:05:03");
 

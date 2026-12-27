@@ -55,6 +55,7 @@ pub fn build_snapshot(
         config_json: serde_json::to_string(config).unwrap_or_default(),
         events,
         service_log,
+        telemetry: None,
     }
 }
 

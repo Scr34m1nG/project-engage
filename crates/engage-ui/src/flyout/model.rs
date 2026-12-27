@@ -1332,12 +1332,22 @@ mod tests {
 
     #[test]
     fn telemetry_info_line_uses_slash() {
-        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
+        let sample = BatteryTelemetry {
+            rate_mw: 23_600,
+            voltage_mv: 16_629,
+            charge_mw: None,
+            discharge_mw: None,
+        };
         assert_eq!(
             telemetry_line(true, Some(sample)).as_deref(),
             Some("1.42 A / 23.6 W")
         );
-        let no_voltage = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 0 };
+        let no_voltage = BatteryTelemetry {
+            rate_mw: 23_600,
+            voltage_mv: 0,
+            charge_mw: None,
+            discharge_mw: None,
+        };
         assert_eq!(telemetry_line(true, Some(no_voltage)), None);
         assert_eq!(telemetry_line(true, None), None);
         assert_eq!(telemetry_line(false, Some(sample)), None);
@@ -1345,7 +1355,12 @@ mod tests {
 
     #[test]
     fn telemetry_line_used_when_nothing_else_is_pending() {
-        let sample = BatteryTelemetry { rate_mw: 23_600, voltage_mv: 16_629 };
+        let sample = BatteryTelemetry {
+            rate_mw: 23_600,
+            voltage_mv: 16_629,
+            charge_mw: None,
+            discharge_mw: None,
+        };
         let vm = build(&Input {
             telemetry: Some(sample),
             telemetry_enabled: true,

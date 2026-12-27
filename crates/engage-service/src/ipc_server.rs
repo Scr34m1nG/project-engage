@@ -207,8 +207,10 @@ impl IpcServer {
                 .and_then(|c| c.query_battery_status())
                 .ok()
                 .map(|(charge_mw, discharge_mw, voltage_mv)| BatteryTelemetry {
-                    rate_mw: charge_mw as i32 - discharge_mw as i32,
+                    rate_mw: charge_mw.unwrap_or(0) as i32 - discharge_mw.unwrap_or(0) as i32,
                     voltage_mv,
+                    charge_mw,
+                    discharge_mw,
                 })
         } else {
             None
