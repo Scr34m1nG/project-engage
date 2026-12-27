@@ -57,7 +57,12 @@ function Invoke-PipeExchange {
         $writer.AutoFlush = $true
         $writer.WriteLine($json)
 
-        $reader = [System.IO.StreamReader]::new($client, [System.Text.UTF8Encoding]::new($false))
+        $reader = [System.IO.StreamReader]::new(
+            $client,
+            [System.Text.UTF8Encoding]::new($false),
+            $false,
+            65536
+        )
         $pending = $reader.ReadLineAsync()
         if (-not $pending.Wait($TimeoutMs)) {
             throw "Timed out after $TimeoutMs ms waiting for a reply to $json"
