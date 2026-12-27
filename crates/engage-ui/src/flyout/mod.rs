@@ -93,6 +93,7 @@ static SLIDER_MIN: AtomicU64 = AtomicU64::new(0);
 static SLIDER_MAX: AtomicU64 = AtomicU64::new(0);
 static SLIDER_STEP: AtomicU64 = AtomicU64::new(0);
 static SLIDER_POS: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_WIDE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, PartialEq)]
 struct HeaderState {
@@ -124,6 +125,8 @@ struct Controls {
     power: HWND,
     labels: [HWND; 8],
     values: [HWND; 8],
+    telemetry_labels: [HWND; 2],
+    telemetry_values: [HWND; 2],
     health_labels: [HWND; 4],
     health_values: [HWND; 4],
     schedule_state: HWND,
@@ -178,6 +181,30 @@ impl Controls {
                     &layout.grid_values[r][c],
                 );
             }
+        }
+
+        let telemetry_label_text = [w!("POWER IN"), w!("POWER OUT")];
+        let mut telemetry_labels = [HWND::default(); 2];
+        let mut telemetry_values = [HWND::default(); 2];
+        for i in 0..2 {
+            telemetry_labels[i] = child(
+                parent,
+                instance,
+                w!("STATIC"),
+                telemetry_label_text[i],
+                text_style,
+                0,
+                &layout.telemetry_labels[i],
+            );
+            telemetry_values[i] = child(
+                parent,
+                instance,
+                w!("STATIC"),
+                w!(""),
+                text_style,
+                0,
+                &layout.telemetry_values[i],
+            );
         }
 
         let info = child(parent, instance, w!("STATIC"), w!(""), text_style, 0, &layout.info);
@@ -316,6 +343,8 @@ impl Controls {
             power,
             labels,
             values,
+            telemetry_labels,
+            telemetry_values,
             health_labels,
             health_values,
             schedule_state,
@@ -492,6 +521,52 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
     set_text(controls.info, &vm.info_text);
     set_visible(controls.info, !vm.info_text.is_empty());
 
+    let (show_strip, show_out, wide, in_label, in_value, out_label, out_value) = match &vm.telemetry {
+        model::TelemetryStrip::Hidden => (false, false, false, "", "", "", ""),
+        model::TelemetryStrip::Normal {
+            in_value,
+            out_value,
+        } => (
+            true,
+            true,
+            false,
+            "POWER IN",
+            in_value.as_str(),
+            "POWER OUT",
+            out_value.as_str(),
+        ),
+        model::TelemetryStrip::NotReported => (
+            true,
+            false,
+            true,
+            "POWER",
+            model::POWER_NOT_REPORTED,
+            "",
+            "",
+        ),
+        model::TelemetryStrip::Legacy { value } => {
+            (true, false, true, "POWER", value.as_str(), "", "")
+        }
+    };
+    set_text(controls.telemetry_labels[0], in_label);
+    set_text(controls.telemetry_values[0], in_value);
+    set_text(controls.telemetry_labels[1], out_label);
+    set_text(controls.telemetry_values[1], out_value);
+    set_visible(controls.telemetry_labels[0], show_strip);
+    set_visible(controls.telemetry_values[0], show_strip);
+    set_visible(controls.telemetry_labels[1], show_out);
+    set_visible(controls.telemetry_values[1], show_out);
+    let wide_changed = TELEMETRY_WIDE.swap(wide, Ordering::SeqCst) != wide;
+    if wide_changed {
+        let geometry = layout::compute(dpi_of(hwnd));
+        let rect = if wide {
+            geometry.telemetry_wide_value
+        } else {
+            geometry.telemetry_values[0]
+        };
+        let _ = MoveWindow(controls.telemetry_values[0], rect.x, rect.y, rect.w, rect.h, true);
+    }
+
     for r in 0..4 {
         for c in 0..2 {
             let i = r * 2 + c;
@@ -556,7 +631,7 @@ unsafe fn apply_model(hwnd: HWND, controls: &Controls, vm: &model::ViewModel) {
         tone: vm.chip_tone,
         version: vm.version_text.clone(),
     };
-    let mut changed = false;
+    let mut changed = wide_changed;
     if let Ok(mut slot) = HEADER.lock() {
         if slot.as_ref() != Some(&next) {
             *slot = Some(next);
@@ -652,6 +727,15 @@ unsafe fn relayout(hwnd: HWND) {
     place(controls.note, &geometry.limit_note);
     place(controls.slider, &geometry.slider);
     place(controls.slider_value, &geometry.slider_value);
+    place(controls.telemetry_labels[0], &geometry.telemetry_labels[0]);
+    place(controls.telemetry_labels[1], &geometry.telemetry_labels[1]);
+    place(controls.telemetry_values[1], &geometry.telemetry_values[1]);
+    let in_value_rect = if TELEMETRY_WIDE.load(Ordering::SeqCst) {
+        geometry.telemetry_wide_value
+    } else {
+        geometry.telemetry_values[0]
+    };
+    place(controls.telemetry_values[0], &in_value_rect);
     place(controls.schedule_state, &geometry.schedule_state);
     place(controls.schedule_detail, &geometry.schedule_detail);
     place(controls.schedule, &geometry.schedule_button);
@@ -700,6 +784,10 @@ unsafe fn apply_fonts(controls: &Controls) {
     for i in 0..8 {
         set_font(controls.labels[i], f.label);
         set_font(controls.values[i], f.value);
+    }
+    for i in 0..2 {
+        set_font(controls.telemetry_labels[i], f.label);
+        set_font(controls.telemetry_values[i], f.value);
     }
     for i in 0..4 {
         set_font(controls.health_labels[i], f.label);
@@ -1009,7 +1097,55 @@ unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
         p.ink,
     );
 
-    // Health strip attached under the grid: sides and bottom, top shared.
+    // Telemetry strip attached under the grid: sides, bottom, and dividers.
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.telemetry.x,
+            y: l.telemetry.y,
+            w: line,
+            h: l.telemetry.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.telemetry.right() - line,
+            y: l.telemetry.y,
+            w: line,
+            h: l.telemetry.h,
+        },
+        p.ink,
+    );
+    fill(
+        hdc,
+        &layout::Rect {
+            x: l.telemetry.x,
+            y: l.telemetry.bottom() - line,
+            w: l.telemetry.w,
+            h: line,
+        },
+        p.ink,
+    );
+    let wide = TELEMETRY_WIDE.load(Ordering::Relaxed);
+    for (i, cell) in l.telemetry_cells.iter().enumerate().skip(1) {
+        if wide && i > 1 {
+            continue;
+        }
+        fill(
+            hdc,
+            &layout::Rect {
+                x: cell.x,
+                y: l.telemetry.y,
+                w: line,
+                h: l.telemetry.h,
+            },
+            p.ink,
+        );
+    }
+
+    // Health strip attached under the telemetry strip: sides and bottom, top shared.
     fill(
         hdc,
         &layout::Rect {

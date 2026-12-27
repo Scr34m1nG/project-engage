@@ -309,6 +309,7 @@ pub struct ViewModel {
     pub autostart_checked: bool,
     pub repair_visible: bool,
     pub info_text: String,
+    pub telemetry: TelemetryStrip,
     pub window_title: String,
 }
 
@@ -333,7 +334,7 @@ impl Default for Input<'_> {
             pending: false,
             action_error: None,
             telemetry: None,
-            telemetry_enabled: false,
+            telemetry_enabled: true,
             diagnostics_pending: false,
             diagnostics_notice: None,
             local_offset_seconds: 0,
@@ -342,15 +343,106 @@ impl Default for Input<'_> {
     }
 }
 
-/// `None` when the line has nothing honest to show: sampling is off, no
-/// sample was received, or the battery reports no voltage (no amp value).
-pub fn telemetry_line(enabled: bool, telemetry: Option<BatteryTelemetry>) -> Option<String> {
-    if !enabled {
-        return None;
-    }
-    let sample = telemetry?;
+pub const TELEMETRY_MISSING: &str = "—";
+pub const POWER_NOT_REPORTED: &str = "NOT REPORTED";
+
+/// Telemetry strip states derived from the cached sample and service version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TelemetryStrip {
+    /// Telemetry OFF: all four strip text layers hidden, slot kept.
+    Hidden,
+    Normal { in_value: String, out_value: String },
+    /// Both rates missing on a v2.1+ service.
+    NotReported,
+    /// v2.0 service: single `POWER` cell with the legacy net line.
+    Legacy { value: String },
+}
+
+pub fn format_watts(watts: f64) -> String {
+    format!("{:.1} W", watts)
+}
+
+fn legacy_net_line(sample: &BatteryTelemetry) -> Option<String> {
     let amps = sample.amps()?;
     Some(format!("{amps:.2} A / {:.1} W", sample.watts()))
+}
+
+/// Parses `major.minor` from a service version string; `None` when malformed.
+pub fn service_minor_version(version: &str) -> Option<(u32, u32)> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    for extra in parts {
+        if extra.parse::<u32>().is_err() {
+            return None;
+        }
+    }
+    Some((major, minor))
+}
+
+/// Services older than 2.1 (or with an unparseable/empty version) lack the
+/// optional IN/OUT rates and use the legacy net line.
+pub fn is_legacy_service(version: &str) -> bool {
+    match service_minor_version(version) {
+        Some((major, minor)) => (major, minor) < (2, 1),
+        None => true,
+    }
+}
+
+pub fn telemetry_strip(
+    status: Option<&IpcResponse>,
+    enabled: bool,
+    telemetry: Option<BatteryTelemetry>,
+) -> TelemetryStrip {
+    if !enabled {
+        return TelemetryStrip::Hidden;
+    }
+    let Some(status) = status else {
+        return TelemetryStrip::Normal {
+            in_value: TELEMETRY_MISSING.to_string(),
+            out_value: TELEMETRY_MISSING.to_string(),
+        };
+    };
+    if !status.success {
+        return TelemetryStrip::Normal {
+            in_value: TELEMETRY_MISSING.to_string(),
+            out_value: TELEMETRY_MISSING.to_string(),
+        };
+    }
+    if is_legacy_service(&status.service_version) {
+        return TelemetryStrip::Legacy {
+            value: telemetry
+                .as_ref()
+                .and_then(legacy_net_line)
+                .unwrap_or_else(|| TELEMETRY_MISSING.to_string()),
+        };
+    }
+    let Some(sample) = telemetry else {
+        return TelemetryStrip::Normal {
+            in_value: TELEMETRY_MISSING.to_string(),
+            out_value: TELEMETRY_MISSING.to_string(),
+        };
+    };
+    match (sample.charge_watts(), sample.discharge_watts()) {
+        (Some(charge), Some(discharge)) => TelemetryStrip::Normal {
+            in_value: format_watts(charge),
+            out_value: format_watts(discharge),
+        },
+        (Some(charge), None) => TelemetryStrip::Normal {
+            in_value: format_watts(charge),
+            out_value: TELEMETRY_MISSING.to_string(),
+        },
+        (None, Some(discharge)) => TelemetryStrip::Normal {
+            in_value: TELEMETRY_MISSING.to_string(),
+            out_value: format_watts(discharge),
+        },
+        (None, None) => TelemetryStrip::NotReported,
+    }
 }
 
 /// Effective limit the hardware is actually holding. The service reports it
@@ -405,7 +497,7 @@ fn info_text(input: &Input) -> String {
     if let Some(notice) = input.diagnostics_notice {
         return notice.to_string();
     }
-    telemetry_line(input.telemetry_enabled, input.telemetry).unwrap_or_default()
+    String::new()
 }
 
 fn field(label: &'static str, value: impl Into<String>) -> DataField {
@@ -543,6 +635,7 @@ pub fn build(input: &Input) -> ViewModel {
         autostart_checked: input.autostart,
         repair_visible: false,
         info_text: info_text(input),
+        telemetry: telemetry_strip(input.status, input.telemetry_enabled, input.telemetry),
         window_title: "Project Engage — CONNECTING".to_string(),
     };
 
@@ -720,6 +813,12 @@ mod tests {
             hardware_limit: None,
             experimental_vendors: false,
         }
+    }
+
+    fn new_service() -> IpcResponse {
+        let mut s = status(VARIABLE_CAPABILITY);
+        s.service_version = "2.1.0".to_string();
+        s
     }
 
     /// Keeps the requested/effective pair coherent with the target under test.
@@ -1321,7 +1420,136 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_info_line_uses_slash() {
+    fn telemetry_strip_four_cells_format_watts() {
+        let p = new_service();
+        let sample = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: Some(0),
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), true, Some(sample)),
+            TelemetryStrip::Normal {
+                in_value: "45.0 W".to_string(),
+                out_value: "0.0 W".to_string()
+            }
+        );
+
+        let discharging = BatteryTelemetry {
+            rate_mw: -12_000,
+            voltage_mv: 0,
+            charge_mw: Some(0),
+            discharge_mw: Some(12_000),
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), true, Some(discharging)),
+            TelemetryStrip::Normal {
+                in_value: "0.0 W".to_string(),
+                out_value: "12.0 W".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn telemetry_strip_one_rate_missing_is_dash() {
+        let p = new_service();
+        let no_charge = BatteryTelemetry {
+            rate_mw: 0,
+            voltage_mv: 16_034,
+            charge_mw: None,
+            discharge_mw: Some(0),
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), true, Some(no_charge)),
+            TelemetryStrip::Normal {
+                in_value: "—".to_string(),
+                out_value: "0.0 W".to_string()
+            }
+        );
+        let no_discharge = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: None,
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), true, Some(no_discharge)),
+            TelemetryStrip::Normal {
+                in_value: "45.0 W".to_string(),
+                out_value: "—".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn telemetry_strip_both_rates_missing_is_not_reported() {
+        let p = new_service();
+        let missing_both = BatteryTelemetry {
+            rate_mw: 0,
+            voltage_mv: 16_034,
+            charge_mw: None,
+            discharge_mw: None,
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), true, Some(missing_both)),
+            TelemetryStrip::NotReported
+        );
+    }
+
+    #[test]
+    fn telemetry_strip_no_sample_or_offline_shows_dashes() {
+        let p = new_service();
+        assert_eq!(
+            telemetry_strip(Some(&p), true, None),
+            TelemetryStrip::Normal {
+                in_value: "—".to_string(),
+                out_value: "—".to_string()
+            }
+        );
+        assert_eq!(
+            telemetry_strip(None, true, None),
+            TelemetryStrip::Normal {
+                in_value: "—".to_string(),
+                out_value: "—".to_string()
+            }
+        );
+        let offline = IpcResponse::error("Service offline");
+        let stale = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: Some(0),
+        };
+        assert_eq!(
+            telemetry_strip(Some(&offline), true, Some(stale)),
+            TelemetryStrip::Normal {
+                in_value: "—".to_string(),
+                out_value: "—".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn telemetry_strip_hidden_when_disabled() {
+        let p = new_service();
+        let sample = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: Some(0),
+        };
+        assert_eq!(
+            telemetry_strip(Some(&p), false, Some(sample)),
+            TelemetryStrip::Hidden
+        );
+        assert_eq!(telemetry_strip(None, false, None), TelemetryStrip::Hidden);
+    }
+
+    #[test]
+    fn telemetry_strip_legacy_service_shows_net_line() {
+        let mut legacy = status(VARIABLE_CAPABILITY);
+        legacy.service_version = "2.0.0".to_string();
         let sample = BatteryTelemetry {
             rate_mw: 23_600,
             voltage_mv: 16_629,
@@ -1329,8 +1557,10 @@ mod tests {
             discharge_mw: None,
         };
         assert_eq!(
-            telemetry_line(true, Some(sample)).as_deref(),
-            Some("1.42 A / 23.6 W")
+            telemetry_strip(Some(&legacy), true, Some(sample)),
+            TelemetryStrip::Legacy {
+                value: "1.42 A / 23.6 W".to_string()
+            }
         );
         let no_voltage = BatteryTelemetry {
             rate_mw: 23_600,
@@ -1338,25 +1568,120 @@ mod tests {
             charge_mw: None,
             discharge_mw: None,
         };
-        assert_eq!(telemetry_line(true, Some(no_voltage)), None);
-        assert_eq!(telemetry_line(true, None), None);
-        assert_eq!(telemetry_line(false, Some(sample)), None);
+        assert_eq!(
+            telemetry_strip(Some(&legacy), true, Some(no_voltage)),
+            TelemetryStrip::Legacy {
+                value: "—".to_string()
+            }
+        );
+        assert_eq!(
+            telemetry_strip(Some(&legacy), true, None),
+            TelemetryStrip::Legacy {
+                value: "—".to_string()
+            }
+        );
     }
 
     #[test]
-    fn telemetry_line_used_when_nothing_else_is_pending() {
+    fn legacy_service_detection_covers_versions_and_malformed() {
+        assert!(is_legacy_service("2.0.0"));
+        assert!(is_legacy_service("1.9.0"));
+        assert!(is_legacy_service(""));
+        assert!(is_legacy_service("unknown"));
+        assert!(is_legacy_service("2"));
+        assert!(is_legacy_service("2.1.x"));
+        assert!(!is_legacy_service("2.1.0"));
+        assert!(!is_legacy_service("2.1"));
+        assert!(!is_legacy_service("2.2.0"));
+        assert!(!is_legacy_service("3.0.0"));
+        assert_eq!(service_minor_version("2.1.0"), Some((2, 1)));
+        assert_eq!(service_minor_version("bad"), None);
+    }
+
+    #[test]
+    fn format_watts_uses_one_decimal() {
+        assert_eq!(format_watts(45.0), "45.0 W");
+        assert_eq!(format_watts(0.0), "0.0 W");
+        assert_eq!(format_watts(23.456), "23.5 W");
+    }
+
+    #[test]
+    fn info_line_stays_empty_with_telemetry_sample() {
+        let mut s = new_service();
+        s.is_charging = true;
         let sample = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: Some(0),
+        };
+        let vm = build(&Input {
+            status: Some(&s),
+            telemetry: Some(sample),
+            telemetry_enabled: true,
+            ..Input::default()
+        });
+        assert_eq!(vm.info_text, "");
+        assert_eq!(
+            vm.telemetry,
+            TelemetryStrip::Normal {
+                in_value: "45.0 W".to_string(),
+                out_value: "0.0 W".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn view_model_carries_strip_state_for_each_status() {
+        let mut s = new_service();
+        s.is_charging = true;
+        let charging = BatteryTelemetry {
+            rate_mw: 45_000,
+            voltage_mv: 16_034,
+            charge_mw: Some(45_000),
+            discharge_mw: Some(0),
+        };
+        let vm = build(&Input {
+            status: Some(&s),
+            telemetry: Some(charging),
+            telemetry_enabled: true,
+            ..Input::default()
+        });
+        assert_eq!(
+            vm.telemetry,
+            TelemetryStrip::Normal {
+                in_value: "45.0 W".to_string(),
+                out_value: "0.0 W".to_string()
+            }
+        );
+
+        let vm = build(&Input {
+            status: Some(&s),
+            telemetry: Some(charging),
+            telemetry_enabled: false,
+            ..Input::default()
+        });
+        assert_eq!(vm.telemetry, TelemetryStrip::Hidden);
+
+        let legacy = status(VARIABLE_CAPABILITY);
+        let old_sample = BatteryTelemetry {
             rate_mw: 23_600,
             voltage_mv: 16_629,
             charge_mw: None,
             discharge_mw: None,
         };
         let vm = build(&Input {
-            telemetry: Some(sample),
+            status: Some(&legacy),
+            telemetry: Some(old_sample),
             telemetry_enabled: true,
             ..Input::default()
         });
-        assert_eq!(vm.info_text, "1.42 A / 23.6 W");
+        assert_eq!(
+            vm.telemetry,
+            TelemetryStrip::Legacy {
+                value: "1.42 A / 23.6 W".to_string()
+            }
+        );
     }
 
     #[test]
