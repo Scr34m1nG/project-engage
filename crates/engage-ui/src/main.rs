@@ -12,6 +12,7 @@ mod flyout;
 mod ipc_client;
 mod platform;
 mod sampler;
+mod theme;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
 use flyout::model;
@@ -35,13 +36,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsChild, IsDialogMessageW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, BM_CLICK, HICON, HMENU, IDI_APPLICATION,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WINDOW_EX_STYLE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CheckMenuRadioItem, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsChild,
+    IsDialogMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    BM_CLICK, HICON, HMENU, IDI_APPLICATION, MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_COMMAND,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 100;
@@ -56,10 +58,13 @@ const ID_TRAY_AUTOSTART: usize = 2005;
 const ID_TRAY_OPEN_PANEL: usize = 2006;
 const ID_TRAY_EXIT_UI: usize = 2007;
 const ID_TRAY_REPAIR_SERVICE: usize = 2008;
-const ID_TRAY_SHOW_LIVE: usize = 2009;
+const ID_TRAY_POWER_TELEMETRY: usize = 2009;
 const ID_TRAY_SAVE_DIAGNOSTICS: usize = 2010;
 const ID_TRAY_LIMIT_100: usize = 2011;
 const ID_TRAY_EXPERIMENTAL: usize = 2012;
+const ID_TRAY_THEME_FOLLOW: usize = 2013;
+const ID_TRAY_THEME_LIGHT: usize = 2014;
+const ID_TRAY_THEME_DARK: usize = 2015;
 
 /// Bounds the second-instance window search to 400 ms, under the 500 ms budget.
 const SECOND_INSTANCE_ATTEMPTS: u32 = 10;
@@ -249,6 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Warm the autostart cache once at startup: the flyout, menu, and tooltip
     // then read only the atomic, never the registry.
     let _ = is_autostart_enabled();
+    theme::init();
 
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null())?;
@@ -483,6 +489,36 @@ unsafe fn add_menu_separator(menu: HMENU) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 }
 
+unsafe fn append_theme_menu(menu: HMENU) {
+    let submenu = match CreatePopupMenu() {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    add_menu_item(submenu, ID_TRAY_THEME_FOLLOW, w!("Follow Windows"), false);
+    add_menu_item(submenu, ID_TRAY_THEME_LIGHT, w!("Light"), false);
+    add_menu_item(submenu, ID_TRAY_THEME_DARK, w!("Dark"), false);
+    let checked = match theme::preference() {
+        theme::ThemePreference::System => ID_TRAY_THEME_FOLLOW,
+        theme::ThemePreference::Light => ID_TRAY_THEME_LIGHT,
+        theme::ThemePreference::Dark => ID_TRAY_THEME_DARK,
+    };
+    let _ = CheckMenuRadioItem(
+        submenu,
+        ID_TRAY_THEME_FOLLOW as u32,
+        ID_TRAY_THEME_DARK as u32,
+        checked as u32,
+        MF_BYCOMMAND.0,
+    );
+    let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Theme"));
+}
+
+fn apply_theme_preference(preference: theme::ThemePreference) {
+    if let Err(error) = theme::set_preference(preference) {
+        log_debug(&format!("theme preference failed: {error}"));
+    }
+    flyout::notify_theme_changed();
+}
+
 unsafe fn append_limit_items(menu: HMENU, status: &engage_ipc::IpcResponse) {
     let effective = model::effective_limit(status);
     match model::limit_capability(&status.capability) {
@@ -537,6 +573,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service"), false);
             add_menu_separator(menu);
+            append_theme_menu(menu);
+            add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_EXIT_UI, w!("Exit Project Engage"), false);
         }
         Some(status) if !status.success => {
@@ -548,10 +586,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
             );
             add_menu_item(
                 menu,
-                ID_TRAY_SHOW_LIVE,
-                w!("Show live current"),
+                ID_TRAY_POWER_TELEMETRY,
+                w!("Power telemetry"),
                 sampler::telemetry_enabled(),
             );
+            add_menu_separator(menu);
+            append_theme_menu(menu);
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
             add_menu_item(menu, ID_TRAY_REPAIR_SERVICE, w!("Repair service"), false);
@@ -581,8 +621,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             );
             add_menu_item(
                 menu,
-                ID_TRAY_SHOW_LIVE,
-                w!("Show live current"),
+                ID_TRAY_POWER_TELEMETRY,
+                w!("Power telemetry"),
                 sampler::telemetry_enabled(),
             );
             add_menu_item(menu, ID_TRAY_SAVE_DIAGNOSTICS, w!("Save diagnostics"), false);
@@ -593,6 +633,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 w!("Experimental vendors (restart)"),
                 status.experimental_vendors,
             );
+            add_menu_separator(menu);
+            append_theme_menu(menu);
             add_menu_separator(menu);
             add_menu_item(menu, ID_TRAY_OPEN_PANEL, w!("Open Project Engage"), false);
             add_menu_separator(menu);
@@ -663,9 +705,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         log_debug(&format!("autostart toggle failed: {e}"));
                     }
                 }
-                ID_TRAY_SHOW_LIVE => {
+                ID_TRAY_POWER_TELEMETRY => {
                     sampler::set_telemetry_enabled(!sampler::telemetry_enabled());
                 }
+                ID_TRAY_THEME_FOLLOW => apply_theme_preference(theme::ThemePreference::System),
+                ID_TRAY_THEME_LIGHT => apply_theme_preference(theme::ThemePreference::Light),
+                ID_TRAY_THEME_DARK => apply_theme_preference(theme::ThemePreference::Dark),
                 ID_TRAY_SAVE_DIAGNOSTICS => sampler::save_diagnostics(),
                 ID_TRAY_OPEN_PANEL => FlyoutWindow::show(),
                 ID_TRAY_REPAIR_SERVICE => request_service_repair(),
@@ -677,6 +722,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 _ => {}
             }
             update_tray_tooltip(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if theme::on_setting_change(wparam.0, lparam.0) {
+                flyout::notify_theme_changed();
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

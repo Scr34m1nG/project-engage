@@ -60,8 +60,10 @@ impl WmiConnection {
             .ok_or_else(|| "WMI connection closed".to_string())
     }
 
-    /// Read ACPI battery telemetry: (charge_mw, discharge_mw, voltage_mv)
-    pub fn query_battery_status(&self) -> Result<(u32, u32, u32), String> {
+    /// Read ACPI battery telemetry:
+    /// (charge_mw, discharge_mw, voltage_mv). A missing rate property is
+    /// `None`; a reported 0 is `Some(0)`; voltage 0 means not reported.
+    pub fn query_battery_status(&self) -> Result<(Option<u32>, Option<u32>, u32), String> {
         unsafe {
             let flags = WBEM_GENERIC_FLAG_TYPE(
                 WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
@@ -87,17 +89,12 @@ impl WmiConnection {
                 .as_ref()
                 .ok_or_else(|| "BatteryStatus instance not found".to_string())?;
 
-            // Missing properties read as 0: some batteries do not report rates.
-            let read = |name: &str| -> u32 {
-                let mut value = VARIANT::default();
-                let ok = object.Get(&BSTR::from(name), 0, &mut value, None, None);
-                match ok {
-                    Ok(()) => u32::try_from(&value).unwrap_or(0),
-                    Err(_) => 0,
-                }
-            };
+            // Missing rate properties are None; a reported 0 stays Some(0).
+            let charge_mw = Self::read_opt_u32(object, "ChargeRate");
+            let discharge_mw = Self::read_opt_u32(object, "DischargeRate");
+            let voltage_mv = Self::read_opt_u32(object, "Voltage").unwrap_or(0);
 
-            Ok((read("ChargeRate"), read("DischargeRate"), read("Voltage")))
+            Ok((charge_mw, discharge_mw, voltage_mv))
         }
     }
 

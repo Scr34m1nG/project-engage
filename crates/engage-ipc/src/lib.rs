@@ -59,6 +59,10 @@ impl IpcRequest {
 pub struct BatteryTelemetry {
     pub rate_mw: i32,
     pub voltage_mv: u32,
+    #[serde(default)]
+    pub charge_mw: Option<u32>,
+    #[serde(default)]
+    pub discharge_mw: Option<u32>,
 }
 
 impl BatteryTelemetry {
@@ -73,6 +77,32 @@ impl BatteryTelemetry {
 
     pub fn watts(&self) -> f64 {
         self.rate_mw as f64 / 1000.0
+    }
+
+    pub fn charge_watts(&self) -> Option<f64> {
+        self.charge_mw.map(|mw| mw as f64 / 1000.0)
+    }
+
+    pub fn discharge_watts(&self) -> Option<f64> {
+        self.discharge_mw.map(|mw| mw as f64 / 1000.0)
+    }
+
+    pub fn charge_amps(&self) -> Option<f64> {
+        let watts = self.charge_watts()?;
+        if self.voltage_mv == 0 {
+            None
+        } else {
+            Some(watts / (self.voltage_mv as f64 / 1000.0))
+        }
+    }
+
+    pub fn discharge_amps(&self) -> Option<f64> {
+        let watts = self.discharge_watts()?;
+        if self.voltage_mv == 0 {
+            None
+        } else {
+            Some(watts / (self.voltage_mv as f64 / 1000.0))
+        }
     }
 }
 
@@ -327,6 +357,8 @@ pub struct DiagnosticsSnapshot {
     pub events: Vec<String>,
     /// Last lines of the service log (last 50).
     pub service_log: Vec<String>,
+    #[serde(default)]
+    pub telemetry: Option<BatteryTelemetry>,
 }
 
 #[cfg(test)]
@@ -355,7 +387,12 @@ mod tests {
             battery_percent: 79,
             is_plugged_in: true,
             is_charging: false,
-            telemetry: Some(BatteryTelemetry { rate_mw: -12000, voltage_mv: 16629 }),
+            telemetry: Some(BatteryTelemetry {
+                rate_mw: -12000,
+                voltage_mv: 16629,
+                charge_mw: Some(0),
+                discharge_mw: Some(12000),
+            }),
             message: "OK".to_string(),
             service_version: "2.0.0".to_string(),
             last_error: None,
@@ -447,10 +484,24 @@ mod tests {
             config_json: r#"{"config_version":2}"#.to_string(),
             events: vec!["limit applied 80%".to_string()],
             service_log: vec!["[engage-service] Entering Win32 Event Loop".to_string()],
+            telemetry: Some(BatteryTelemetry {
+                rate_mw: 0,
+                voltage_mv: 16034,
+                charge_mw: Some(0),
+                discharge_mw: Some(0),
+            }),
         };
         let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"telemetry\":{\"rate_mw\":0,\"voltage_mv\":16034,\"charge_mw\":0,\"discharge_mw\":0}"));
         let parsed: DiagnosticsSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, snap);
+    }
+
+    #[test]
+    fn test_diagnostics_snapshot_without_telemetry_parses_none() {
+        let json = r#"{"app_version":"2.0.0","service_version":"2.0.0","os":"Windows","vendor":"Acer","model":"Nitro","capability":"Fixed","config_json":"{}","events":[],"service_log":[]}"#;
+        let snap: DiagnosticsSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snap.telemetry, None);
     }
 
     #[test]
@@ -480,18 +531,81 @@ mod tests {
 
     #[test]
     fn test_telemetry_conversions() {
-        let t = BatteryTelemetry { rate_mw: 23600, voltage_mv: 16629 };
+        let t = BatteryTelemetry {
+            rate_mw: 23600,
+            voltage_mv: 16629,
+            charge_mw: Some(23600),
+            discharge_mw: Some(0),
+        };
         assert!((t.watts() - 23.6).abs() < 0.001);
         assert!((t.amps().unwrap() - 1.419).abs() < 0.002);
-        let discharging = BatteryTelemetry { rate_mw: -12000, voltage_mv: 15000 };
+        assert!((t.charge_watts().unwrap() - 23.6).abs() < 0.001);
+        assert_eq!(t.discharge_watts(), Some(0.0));
+        assert!((t.charge_amps().unwrap() - 1.419).abs() < 0.002);
+        assert_eq!(t.discharge_amps(), Some(0.0));
+        let discharging = BatteryTelemetry {
+            rate_mw: -12000,
+            voltage_mv: 15000,
+            charge_mw: None,
+            discharge_mw: Some(12000),
+        };
         assert!(discharging.amps().unwrap() < 0.0);
+        assert_eq!(discharging.charge_watts(), None);
+        assert_eq!(discharging.charge_amps(), None);
+        assert!((discharging.discharge_watts().unwrap() - 12.0).abs() < 0.001);
+        assert!((discharging.discharge_amps().unwrap() - 0.8).abs() < 0.001);
     }
 
     #[test]
     fn test_telemetry_zero_voltage_has_no_amps() {
-        let t = BatteryTelemetry { rate_mw: 5000, voltage_mv: 0 };
+        let t = BatteryTelemetry {
+            rate_mw: 5000,
+            voltage_mv: 0,
+            charge_mw: Some(5000),
+            discharge_mw: Some(0),
+        };
         assert_eq!(t.amps(), None);
+        assert_eq!(t.charge_amps(), None);
+        assert_eq!(t.discharge_amps(), None);
         assert!((t.watts() - 5.0).abs() < 0.001);
+        assert_eq!(t.charge_watts(), Some(5.0));
+    }
+
+    #[test]
+    fn test_telemetry_optional_fields_absent_in_old_payload() {
+        let json = r#"{"rate_mw":23600,"voltage_mv":16629}"#;
+        let t: BatteryTelemetry = serde_json::from_str(json).unwrap();
+        assert_eq!(t.rate_mw, 23600);
+        assert_eq!(t.voltage_mv, 16629);
+        assert_eq!(t.charge_mw, None);
+        assert_eq!(t.discharge_mw, None);
+        assert_eq!(t.charge_watts(), None);
+        assert_eq!(t.discharge_watts(), None);
+    }
+
+    #[test]
+    fn test_telemetry_reported_zero_stays_some_zero() {
+        let json = r#"{"rate_mw":0,"voltage_mv":16034,"charge_mw":0,"discharge_mw":0}"#;
+        let t: BatteryTelemetry = serde_json::from_str(json).unwrap();
+        assert_eq!(t.charge_mw, Some(0));
+        assert_eq!(t.discharge_mw, Some(0));
+        assert_eq!(t.charge_watts(), Some(0.0));
+        assert_eq!(t.discharge_watts(), Some(0.0));
+    }
+
+    #[test]
+    fn test_telemetry_roundtrip_includes_optional_fields() {
+        let t = BatteryTelemetry {
+            rate_mw: 23000,
+            voltage_mv: 16000,
+            charge_mw: Some(23000),
+            discharge_mw: None,
+        };
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(json.contains("\"charge_mw\":23000"));
+        assert!(json.contains("\"discharge_mw\":null"));
+        let parsed: BatteryTelemetry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, t);
     }
 
     #[test]

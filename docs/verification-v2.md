@@ -229,3 +229,136 @@ Diagnostics and TLC:
 Installed binaries: `C:\Program Files\ProjectEngage\` — `ProjectEngage.exe`
 (402,432 B, `75F84B5C…`), `engage-service.exe` (379,904 B, `AA036F49…`),
 `Uninstall.exe` (235,520 B, `B769EA8D…`).
+
+---
+
+# Project Engage 2.1.0 — Telemetry and Theme Verification Record
+
+Date: 2026-12-27
+Code: `9e3d513` (`feature/v2.1.0-telemetry`, branched from `develop` @ `8617258`)
+Reference: v2.1.0 telemetry PRD (AC-T1..AC-T13) and the approved FigCraft
+handoff (Option B — Telemetry Strip, 412×612 at 96 DPI).
+
+## Branch and commits
+
+| Commit | Summary |
+|---|---|
+| `33c76b2` | feat(tools): add read-only telemetry verb to ipc probe |
+| `0f41812` | feat(ipc): add optional charge and discharge battery rates |
+| `4f88863` | feat(service): report optional telemetry rates and diagnostics sample |
+| `c0aba13` | feat(ui): add neutral palette and Follow Windows theme preference |
+| `1b4ff52` | feat(ui): add telemetry strip layout and view model |
+| `92f121e` | feat(ui): add tray Power telemetry and Theme menu with diagnostics sample |
+| `0979cf7` | chore(release): bump version to 2.1.0 |
+| `9e3d513` | fix(tools): read full ipc-probe diagnostics reply |
+
+## Artifacts (`dist`, built from `0979cf7`)
+
+Built at `0979cf7`; `9e3d513` changes only `tools/ipc-probe.ps1`, so the
+artifacts contain the same crate sources.
+
+| File | Bytes | SHA256 |
+|---|---:|---|
+| `ProjectEngage.exe` | 411,136 | `2592D216A4166FAD910FADA2623ACF55D6E26E9BDC19389654724786FE5590A6` |
+| `engage-service.exe` | 380,928 | `9ED74C08ADDD8BB483392825F9CD94BA61B651CD40651C7F4C59AFD69EF23DF0` |
+| `Uninstall.exe` | 235,520 | `D55ABB74C52B34BED0D51B949EA036BC8722BECAB0830AE76F65592480C01C4A` |
+| `ProjectEngage-Setup.exe` | 1,325,568 | `EE03C1B1C5A50151EDD92B2F6E9D7DA2D5A85BF3C1B79D4C29032CC69780FFB8` |
+
+## Baseline and scope
+
+The v2.0 AC matrix above remains the baseline for model and layout behavior.
+v2.1.0 changes the flyout height 412×584 → 412×612 (telemetry strip) and
+replaces the palette with the neutral/monochrome Light/Dark pair; the v2.0
+AC-17 visual review is superseded by the v2.1.0 design (FigCraft handoff,
+Option B — Telemetry Strip, 412×612 at 96 DPI). The schedule/executor protocol
+is untouched since v2.0, so the TLC models and results above are unchanged.
+
+## Static verification
+
+- `cargo test --workspace` — **271 passed, 0 failed** (hal 30, ipc 32, service
+  91, ui 116, uninstaller 2).
+- Installer crate tests — **6 passed**.
+- `cargo build --release` — zero warnings.
+- TLC not changed (schedule/executor protocol untouched since v2.0).
+
+## Clean uninstall and clean install
+
+Elevated run; evidence `%TEMP%\engage-v2.1-clean-install.log`.
+
+| Phase | Result | Measured evidence |
+|---|---|---|
+| Uninstall (installed 2.1.0) | PASS | exit 0; dialogs Yes / Yes (remove settings) / OK; after uninstall: service absent, `ProjectEngageServiceRepair` and legacy task absent, HKCU Run absent, ARP absent, `C:\ProgramData\ProjectEngage` absent, install dir only `Uninstall.exe` (pending delete at reboot) |
+| Clean install (`ProjectEngage-Setup.exe`) | PASS | exit 0, modal dismissed; installed files hashes equal `dist`; service RUNNING; ARP `DisplayVersion` 2.1.0; HKCU Run `"C:\Program Files\ProjectEngage\ProjectEngage.exe"`; repair task present; ProgramData fresh with only `config.json` (327 B) and defaults (`config_version 2`, `active_limit 80`, `previous_limit 80`, `one_shot false`, `drain true`, schedule disabled with default times 1320/420, `experimental_vendors false`) |
+
+The first attempt's uninstall was skipped because the v2.0 installed
+`Uninstall.exe` had been removed at reboot (pending delete-at-reboot from an
+older uninstall); no product action failed. The second run with the 2.1.0
+uninstaller did the clean uninstall.
+
+## Acceptance criteria (AC-T1..AC-T13)
+
+| AC | Criterion (abridged) | Status | Measured evidence |
+|---|---|---|---|
+| AC-T1 | Charging from the charger: `POWER IN` equals `ChargeRate / 1000` within 0.1 W; `POWER OUT` shows the reported value | **PASS** | `one-shot on` → `charge_mw=16024` at 7 s → strip `POWER IN 16.0 W`, `POWER OUT 0.0 W`; second burst `charge_mw=25367` == WMI `BatteryStatus.ChargeRate 25367` → strip `POWER IN 25.4 W` (Δ0.033 W); `one-shot off` → `active_limit 80`, `one_shot false`, `POWER IN 0.0 W` |
+| AC-T2 | On battery (unplugged, discharging): `POWER OUT` equals `DischargeRate / 1000` within 0.1 W; `POWER IN` shows the reported value | **NOT MEASURED** | No unplug / discharging run was performed; live measurements cover charging and holding only |
+| AC-T3 | Plugged and holding at the limit: both cells show reported `0.0 W`, not `—` / `NOT REPORTED`; no claim of total computer consumption or adapter/AC-system wattage | **PASS** | Probe `charge_mw=0, discharge_mw=0, rate_mw=0, voltage_mv=16030`; strip `POWER IN 0.0 W`, `POWER OUT 0.0 W`; hero `HOLDING ABOVE LIMIT: 80%`, grid `POWER` = `AC CONNECTED`, `CHARGING` = `NO`; no adapter or AC-system wattage shown |
+| AC-T4 | Missing-rate case: missing cell `—`, other shows its value; missing class/instance `POWER NOT REPORTED`; no fabricated `0.0 W` | **NOT MEASURED** (unit-tested only) | Unit tests cover missing-rate and both-missing paths; no missing-property battery was available for a live run |
+| AC-T5 | Fresh install, tray untouched: opening the flyout shows the readout | **PASS** | Clean install defaults; first flyout open showed the strip (`POWER IN 0.0 W`, `POWER OUT 0.0 W`) with telemetry default ON and no tray `Power telemetry` toggle |
+| AC-T6 | With the flyout closed, zero `GetTelemetry` requests and zero telemetry WMI reads; opening resumes; closing clears the readout | **NOT MEASURED** | `GetTelemetry` call count cannot be observed from outside the app; the code path is unchanged from v2.0 (sampling gated on `FLYOUT_OPEN && TELEMETRY_ENABLED`, cache cleared on close) |
+| AC-T7 | Tray `Power telemetry` OFF hides the four strip text layers (28 px slot and 412×612 window kept) and stops `GetTelemetry`; ON resumes | **PASS** (visual toggle) | Tray 2009 OFF → four strip statics hidden (`vis=False`, text cleared), rect still 412×612, 28 px ruled slot kept; ON restores. Stopping `GetTelemetry` is not externally observable (same limit as AC-T6) |
+| AC-T8 | Mixed versions: v2.1 UI with a v2.0 payload shows the legacy net line; a v2.0 UI still parses the v2.1 payload | **NOT MEASURED** (unit-tested only) | Mixed-version fallback is unit-tested only; no mixed install was exercised live |
+| AC-T9 | `Save diagnostics` output contains the telemetry sample (or `not reported`), matching the probe | **PASS** | Tray save → `Documents\ProjectEngage\diagnostics-20261227-123303.txt` contains `Telemetry: IN 0.0 W  OUT 0.0 W  VOLT 16.03 V` and `App: 2.1.0  Service: 2.1.0`; probe `diagnostics` JSON has `diagnostics.telemetry` after D2 fix |
+| AC-T10 | Visual review against the approved FigCraft design: F-T3/F-T4 fixed, no new controls, no clipping at 96/120/144/192 DPI, window 412×612, strip present in all telemetry states, no gauges/charts/emoji | **PASS** (96 DPI; D1 documented) | 412×612 at 96 DPI; title `Project Engage — HOLDING ABOVE LIMIT: 80%, battery 82%`; header `v2.1.0`; strip statics `POWER IN` (9,319,86,28), `0.0 W` (105,319,78,28), `POWER OUT` (193,319,102,28), `0.0 W` (305,319,94,28); Dark palette `#1F201E` 196,313 px, `#DCDAD2` 31,014, `#C2410C` 2,118, `#30312D` 2,671; Light `#F2F2EF` 201,394, `#141412` 30,394, `#DFDFD9` 2,671, `#C2410C` 2,118. Live review at 96 DPI only; 120/144/192 DPI and missing-rate states were not live. D1 below |
+| AC-T11 | `cargo test --workspace` passes with new optional-mapping, formatting and theme mapping tests; release build zero warnings; installed hashes equal `dist` | **PASS** | 271 passed / 0 failed; installer crate 6 passed; `cargo build --release` zero warnings; clean-install hashes equal `dist`; TLC unchanged |
+| AC-T12 | `Follow Windows` (default): `AppsUseLightTheme=0` opens dark; toggling the Windows app theme while running switches live; `1` is light | **PASS** | `AppsUseLightTheme` 0 → 1 + broadcast `WM_SETTINGCHANGE` (`ImmersiveColorSet`) → Light (`#F2F2EF`) in ~1.4 s; restored 0 + broadcast → Dark (`#1F201E`); default with 0 was dark |
+| AC-T13 | Manual theme: tray `Dark` forces dark on light system, `Light` forces light on dark system, `Follow Windows` restores; survives UI restart; High Contrast overrides; text pairs pass AA | **PASS** (live switch + registry); **NOT MEASURED** (UI restart, live High Contrast) | Tray 2013 / 2014 / 2015 applied live to the open flyout with same PID/hwnd, rect stayed 412×612; `HKCU\Software\ProjectEngage\Theme` = `system` / `light` / `dark` (palettes above). UI-restart persistence, live High Contrast, and runtime contrast were not separately measured; AA contrast is documented in the handoff |
+
+## Non-functional statements
+
+- **No new poller; sampling only while the flyout is open.** The UI sampling
+  rule is unchanged from v2.0: `FLYOUT_OPEN && TELEMETRY_ENABLED`, cache
+  cleared on close. No service poller or background thread was added;
+  `GetTelemetry` reuses the existing request path. The closed-flyout request
+  count was not observable from outside (AC-T6).
+- **`WM_PAINT` reads cached state only.** Theme and system preferences are read
+  at startup and on theme changes; paint reads the cached view model and cached
+  palette, with no IPC, file or registry I/O in paint.
+- **No new dependency, service or config schema.** No crate dependency was
+  added; the single existing `ProjectEngage` service is unchanged;
+  `config.json` stays `config_version 2` with no new field; the theme
+  preference is stored in `HKCU\Software\ProjectEngage\Theme`.
+- **Process and privilege state.** One non-elevated UI process
+  (`TokenElevation=0`), service `ProjectEngage` Running/Automatic, 0 child
+  processes over 4 s sampling, single-instance behavior unchanged.
+- **TLC.** Not changed; the schedule/executor protocol is untouched since v2.0.
+- Timing, CPU and memory NFR numbers were not re-measured in this pass; the
+  v2.0 NFR table above remains the baseline.
+
+## Deviations and informational notes
+
+- **D1 — documented visual deviation (Dark theme controls).** In Dark theme the
+  two radios and two checkboxes (and schedule-dialog checkboxes) still render as
+  Windows' light classic widgets (white `#FFFFFF` well, gray border, black
+  tick) instead of the handoff's paper-well/ink-tick tokens; everything else
+  matches the tokens. The `uxtheme` dark-mode opt-in (`SetPreferredAppMode` /
+  `AllowDarkModeForWindow` + manifest common-controls v6) was attempted: without
+  v6 controls stay light; with v6 the dark controls work but radio labels
+  degrade to black-on-dark (contrast regression) and the system accent dot is
+  used. The experiment was reverted; no code was kept. A fix would need
+  custom-drawn controls or a different approved token mapping.
+- **D2 — fixed (`9e3d513`).** `tools/ipc-probe.ps1 diagnostics` truncated
+  replies at 1024 chars; fixed with a 65,536-byte reader buffer. `diagnostics`
+  now returns the full 1,738-byte valid JSON with `diagnostics.telemetry`.
+- **Informational.** WMI `ChargeRate` is bursty (0 ↔ 16–25 W); the strip
+  follows the reported value. The `DIAGNOSTICS SAVED:` info line persists across
+  flyout close/reopen (cosmetic, v2.0 behaviour).
+
+## Evidence paths
+
+- Live verification log: `%TEMP%\engage-m5v21.log`
+- Live screenshots: `%TEMP%\engage-v2.1\`
+- Clean uninstall / clean install log: `%TEMP%\engage-v2.1-clean-install.log`
+- Diagnostics export:
+  `%USERPROFILE%\Documents\ProjectEngage\diagnostics-20261227-123303.txt`
+- FigCraft handoff:
+  `C:\Users\Adyatma Ruliff B\Documents\Archive\D\Design\project-engage-v2.1.0-telemetry\handoff\handoff.md`

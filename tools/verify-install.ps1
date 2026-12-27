@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-M8 end-to-end install verification for Project Engage v2.0.0.
+M8 end-to-end install verification for Project Engage v2.1.0.
 
 .DESCRIPTION
 Run this in M8 WITH the user's confirmation. It is designed to run
@@ -14,7 +14,7 @@ Sections:
   0. Pre-state snapshot (service, tasks, HKCU Run, ARP, install dir, config)
   1. Install (one UAC, approved by the operator)
   2. Verify service RUNNING + bin path, legacy task gone, repair task exists
-     with the fixed highest/interactive action, HKCU Run, ARP 2.0.0
+     with the fixed highest/interactive action, HKCU Run, ARP 2.1.0
   3. Launch the installed UI non-elevated: zero console children, UI process
      token not elevated, tray/flyout window present
   4. sc stop completes within 5 s (AC-4); hidden schtasks /run triggers the
@@ -189,7 +189,7 @@ function Sample-ConsoleChildren {
 }
 
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
-Write-Host 'Project Engage v2.0.0 install verification (M8)' -ForegroundColor Cyan
+Write-Host 'Project Engage v2.1.0 install verification (M8)' -ForegroundColor Cyan
 
 # ---------------------------------------------------------------- 0. pre-state
 Write-Host "`n[0] Pre-state snapshot"
@@ -241,7 +241,7 @@ $runData = $(if (Test-Path $RunKey) { (Get-ItemProperty -Path $RunKey -Name $Run
 Assert-Step 'HKCU Run autostart' ($runData -eq "`"$InstallDir\ProjectEngage.exe`"") "got '$runData'"
 
 $arp = Get-ItemProperty -Path $ArpKey -ErrorAction SilentlyContinue
-Assert-Step 'ARP DisplayVersion 2.0.0' ($arp.DisplayVersion -eq '2.0.0') "got '$($arp.DisplayVersion)'"
+Assert-Step 'ARP DisplayVersion 2.1.0' ($arp.DisplayVersion -eq '2.1.0') "got '$($arp.DisplayVersion)'"
 Assert-Step 'ARP InstallLocation' ($arp.InstallLocation -eq $InstallDir) "got '$($arp.InstallLocation)'"
 Assert-Step 'ARP UninstallString' ($arp.UninstallString -like "*$InstallDir\Uninstall.exe*") "got '$($arp.UninstallString)'"
 
