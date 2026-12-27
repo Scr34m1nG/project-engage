@@ -82,6 +82,30 @@ cmdlet may fail where the COM query succeeds.
 Firmware that omits a value shows `NOT REPORTED` for health and `—` for the raw
 value — nothing is fabricated.
 
+## Telemetry and theme (v2.1.0)
+
+- **Telemetry strip.** While the flyout is open it shows `POWER IN`
+  (charger → battery) and `POWER OUT` (battery → computer), read from ACPI
+  `root\WMI` `BatteryStatus` (`ChargeRate` / `DischargeRate`) and formatted
+  as `x.x W`. A missing rate shows `—`; when both are missing the strip shows
+  `POWER NOT REPORTED`. These are battery-port rates: adapter-total input and
+  AC-system draw are not measured or estimated, and `POWER OUT` while on AC
+  is the battery's reported `0.0 W`, not total computer consumption.
+- **On by default, sampled only while open.** The tray check item
+  `Power telemetry` toggles the strip; it is on by default. Sampling runs only
+  while the flyout is open and telemetry is on; closing clears the sample.
+  Turning telemetry off hides the strip labels and values and keeps the 28 px
+  ruled slot, so the window stays 412 × 612 at 96 DPI.
+- **Theme.** The tray `Theme` submenu offers `Follow Windows` (default),
+  `Light`, and `Dark`; the choice is persisted in
+  `HKCU\Software\ProjectEngage\Theme` (`system`, `light`, `dark`) and applies
+  live without a restart. `Follow Windows` follows the Windows app theme
+  (`AppsUseLightTheme`) live; Windows High Contrast overrides either
+  preference. The palette is neutral/monochrome with one accent (`#C2410C`),
+  and theme changes do not resize the flyout.
+- **Diagnostics.** `Save diagnostics` adds a `Telemetry:` line with the last
+  sample (`IN`, `OUT`, `VOLT`).
+
 ## Build
 
 ```
@@ -89,7 +113,7 @@ pwsh -File build.ps1
 ```
 
 Builds the workspace release binaries, then the excluded installer crate
-(which embeds them), asserts every crate version is `2.0.0`, and copies:
+(which embeds them), asserts every crate version is `2.1.0`, and copies:
 
 - `dist\ProjectEngage.exe` — tray UI
 - `dist\engage-service.exe` — service
@@ -139,14 +163,16 @@ the uninstaller UAC prompts plus the uninstaller dialogs, and it uninstalls at
 the end unless `-SkipUninstall` is used.
 
 `ipc-probe.ps1` (PowerShell 7) talks to the service over the named pipe as the
-invoking user and needs no elevation. Verbs: `status`, `set-limit <n>`,
-`one-shot <on|off>`, `schedule-set <start HH:mm> <end HH:mm> <target> <restore>`,
+invoking user and needs no elevation. Verbs: `status`, `telemetry`,
+`set-limit <n>`, `one-shot <on|off>`,
+`schedule-set <start HH:mm> <end HH:mm> <target> <restore>`,
 `schedule-disable`, `diagnostics`, `experimental <on|off>`. Read-only verbs
 retry; mutations are sent once and the tool says so if no reply arrives.
 
 ## Verification
 
-v2.0 release verification (static tests, TLC, AC matrix, deferred items):
+v2.0 and v2.1.0 release verification (static tests, TLC, AC matrices,
+deviations, deferred items):
 [`docs/verification-v2.md`](docs/verification-v2.md).
 
 Reference: `spec/Schedule.tla` models the charge schedule state machine
