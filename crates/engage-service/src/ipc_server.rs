@@ -45,6 +45,41 @@ fn connect_error_is_connected(code: u32) -> bool {
     code == ERROR_PIPE_CONNECTED.0 || code == ERROR_NO_DATA.0
 }
 
+/// Maps a BatteryStatus sample to the IPC payload. Legacy `rate_mw` stays the
+/// net (missing rate counts as 0 for the net only); the optional fields keep
+/// `None` distinct from a reported `Some(0)`.
+fn telemetry_sample(
+    charge_mw: Option<u32>,
+    discharge_mw: Option<u32>,
+    voltage_mv: u32,
+) -> BatteryTelemetry {
+    BatteryTelemetry {
+        rate_mw: charge_mw.unwrap_or(0) as i32 - discharge_mw.unwrap_or(0) as i32,
+        voltage_mv,
+        charge_mw,
+        discharge_mw,
+    }
+}
+
+/// FR-T3.4: claim `Telemetry OK` only when a sample was obtained; otherwise
+/// keep `telemetry: None` and state why in the message.
+fn telemetry_reply(
+    result: Result<(Option<u32>, Option<u32>, u32), String>,
+) -> (Option<BatteryTelemetry>, String) {
+    match result {
+        Ok((charge_mw, discharge_mw, voltage_mv)) => (
+            Some(telemetry_sample(charge_mw, discharge_mw, voltage_mv)),
+            "Telemetry OK".to_string(),
+        ),
+        Err(e) => (None, format!("Telemetry unavailable: {e}")),
+    }
+}
+
+fn query_telemetry() -> Result<(Option<u32>, Option<u32>, u32), String> {
+    engage_hal::wmi_utils::WmiConnection::connect_root_wmi()
+        .and_then(|c| c.query_battery_status())
+}
+
 pub struct IpcServer {
     running: Arc<AtomicBool>,
 }
@@ -201,21 +236,6 @@ impl IpcServer {
             Err(e) => return IpcResponse::error(format!("Invalid IPC JSON: {e}")),
         };
 
-        // Read WMI before taking the state lock: a stalled provider must not block SetLimit or power events.
-        let telemetry = if matches!(req, IpcRequest::GetTelemetry) {
-            engage_hal::wmi_utils::WmiConnection::connect_root_wmi()
-                .and_then(|c| c.query_battery_status())
-                .ok()
-                .map(|(charge_mw, discharge_mw, voltage_mv)| BatteryTelemetry {
-                    rate_mw: charge_mw.unwrap_or(0) as i32 - discharge_mw.unwrap_or(0) as i32,
-                    voltage_mv,
-                    charge_mw,
-                    discharge_mw,
-                })
-        } else {
-            None
-        };
-
         match req {
             IpcRequest::GetStatus => {
                 let s = match state.lock() {
@@ -226,13 +246,15 @@ impl IpcServer {
                 Self::respond(&s, pct, plugged, charging, None, true, "Status OK".to_string(), health)
             }
             IpcRequest::GetTelemetry => {
+                // Read WMI before taking the state lock: a stalled provider must not block SetLimit or power events.
+                let (telemetry, message) = telemetry_reply(query_telemetry());
                 let s = match state.lock() {
                     Ok(guard) => guard,
                     Err(e) => return IpcResponse::error(format!("State mutex poisoned: {e}")),
                 };
                 let (pct, plugged, charging) = query_power_status();
                 Self::respond(
-                    &s, pct, plugged, charging, telemetry, true, "Telemetry OK".to_string(), health,
+                    &s, pct, plugged, charging, telemetry, true, message, health,
                 )
             }
             IpcRequest::GetHealth => {
@@ -350,6 +372,11 @@ impl IpcServer {
                 Self::capability_fields(&s),
             )
         };
+        let telemetry = query_telemetry()
+            .ok()
+            .map(|(charge_mw, discharge_mw, voltage_mv)| {
+                telemetry_sample(charge_mw, discharge_mw, voltage_mv)
+            });
         let service_log = diagnostics::last_log_lines_at(
             &diagnostics::service_log_path(),
             diagnostics::SERVICE_LOG_LINES,
@@ -362,6 +389,7 @@ impl IpcServer {
             &config,
             events,
             service_log,
+            telemetry,
         );
         let (pct, plugged, charging) = query_power_status();
         IpcResponse {
@@ -940,6 +968,88 @@ mod tests {
             snapshot.config_json.contains("\"experimental_vendors\":true"),
             "config_json: {}",
             snapshot.config_json
+        );
+    }
+
+    #[test]
+    fn telemetry_sample_maps_optional_rates_and_keeps_missing_distinct_from_zero() {
+        use super::telemetry_sample;
+        use engage_ipc::BatteryTelemetry;
+
+        let charging = telemetry_sample(Some(23000), Some(0), 16034);
+        assert_eq!(
+            charging,
+            BatteryTelemetry {
+                rate_mw: 23000,
+                voltage_mv: 16034,
+                charge_mw: Some(23000),
+                discharge_mw: Some(0),
+            }
+        );
+
+        let discharging = telemetry_sample(Some(0), Some(12000), 15000);
+        assert_eq!(
+            discharging,
+            BatteryTelemetry {
+                rate_mw: -12000,
+                voltage_mv: 15000,
+                charge_mw: Some(0),
+                discharge_mw: Some(12000),
+            }
+        );
+
+        let only_discharge = telemetry_sample(None, Some(12000), 15000);
+        assert_eq!(only_discharge.charge_mw, None);
+        assert_eq!(only_discharge.discharge_mw, Some(12000));
+        assert_eq!(only_discharge.rate_mw, -12000);
+
+        let only_charge = telemetry_sample(Some(5000), None, 0);
+        assert_eq!(only_charge.charge_mw, Some(5000));
+        assert_eq!(only_charge.discharge_mw, None);
+        assert_eq!(only_charge.rate_mw, 5000);
+        assert_eq!(only_charge.voltage_mv, 0);
+
+        let neither = telemetry_sample(None, None, 16000);
+        assert_eq!(neither.charge_mw, None);
+        assert_eq!(neither.discharge_mw, None);
+        assert_eq!(neither.rate_mw, 0, "legacy net only; optional rates stay absent");
+    }
+
+    #[test]
+    fn telemetry_reply_message_depends_on_whether_a_sample_was_obtained() {
+        use super::telemetry_reply;
+        use engage_ipc::BatteryTelemetry;
+
+        let (telemetry, message) = telemetry_reply(Ok((Some(23000), Some(0), 16034)));
+        assert_eq!(
+            telemetry,
+            Some(BatteryTelemetry {
+                rate_mw: 23000,
+                voltage_mv: 16034,
+                charge_mw: Some(23000),
+                discharge_mw: Some(0),
+            })
+        );
+        assert_eq!(message, "Telemetry OK");
+
+        let (telemetry, message) = telemetry_reply(Ok((Some(0), Some(0), 16034)));
+        assert_eq!(
+            telemetry,
+            Some(BatteryTelemetry {
+                rate_mw: 0,
+                voltage_mv: 16034,
+                charge_mw: Some(0),
+                discharge_mw: Some(0),
+            }),
+            "reported zeros are a valid sample"
+        );
+        assert_eq!(message, "Telemetry OK");
+
+        let (telemetry, message) = telemetry_reply(Err("BatteryStatus instance not found".to_string()));
+        assert_eq!(telemetry, None);
+        assert_eq!(
+            message,
+            "Telemetry unavailable: BatteryStatus instance not found"
         );
     }
 }
