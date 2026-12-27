@@ -38,7 +38,7 @@ static LAST_ACTION_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static DIAGNOSTICS_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static DIAGNOSTICS_PENDING: AtomicBool = AtomicBool::new(false);
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
+static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
 static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PAINT_LOG: OnceLock<bool> = OnceLock::new();
@@ -316,6 +316,10 @@ pub fn format_diagnostics(snapshot: &DiagnosticsSnapshot, generated: &str) -> St
         "Controller: {} / {} / {}\r\n",
         snapshot.vendor, snapshot.model, snapshot.capability
     ));
+    text.push_str(&format!(
+        "Telemetry: {}\r\n",
+        telemetry_summary(snapshot.telemetry.as_ref())
+    ));
     text.push_str(&format!("Config: {}\r\n", snapshot.config_json));
     text.push_str("Events (last 100):\r\n");
     for event in &snapshot.events {
@@ -326,6 +330,28 @@ pub fn format_diagnostics(snapshot: &DiagnosticsSnapshot, generated: &str) -> St
         text.push_str(&format!("  {line}\r\n"));
     }
     text
+}
+
+pub fn telemetry_summary(telemetry: Option<&BatteryTelemetry>) -> String {
+    let Some(sample) = telemetry else {
+        return "not reported".to_string();
+    };
+    let watts = |value: Option<f64>| {
+        value
+            .map(crate::flyout::model::format_watts)
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let volts = if sample.voltage_mv > 0 {
+        format!("{:.2} V", sample.voltage_mv as f64 / 1000.0)
+    } else {
+        "—".to_string()
+    };
+    format!(
+        "IN {}  OUT {}  VOLT {}",
+        watts(sample.charge_watts()),
+        watts(sample.discharge_watts()),
+        volts
+    )
 }
 
 fn set_telemetry(telemetry: Option<BatteryTelemetry>) {
@@ -438,10 +464,54 @@ mod tests {
         assert!(text.contains("OS: Microsoft Windows 11 (build 26300)"));
         assert!(text.contains("Controller: Acer / Nitro AN515-45 / FixedToggleWithHysteresis"));
         assert!(text.contains(r#"Config: {"active_limit":80}"#));
+        assert!(text.contains("Telemetry: not reported"));
         assert!(text.contains("Events (last 100):"));
         assert!(text.contains("  limit applied 80%"));
         assert!(text.contains("Service log (last 50):"));
         assert!(text.contains("  service started"));
+    }
+
+    #[test]
+    fn diagnostics_text_contains_telemetry_sample() {
+        let snapshot = DiagnosticsSnapshot {
+            app_version: "2.1.0".to_string(),
+            service_version: "2.1.0".to_string(),
+            os: "Microsoft Windows 11".to_string(),
+            vendor: "Acer".to_string(),
+            model: "Nitro AN515-45".to_string(),
+            capability: "FixedToggleWithHysteresis".to_string(),
+            config_json: "{}".to_string(),
+            events: vec![],
+            service_log: vec![],
+            telemetry: Some(engage_ipc::BatteryTelemetry {
+                rate_mw: 45_000,
+                voltage_mv: 16_034,
+                charge_mw: Some(45_000),
+                discharge_mw: Some(0),
+            }),
+        };
+        let text = format_diagnostics(&snapshot, "2026-12-27 00:00:00");
+        assert!(text.contains("Telemetry: IN 45.0 W  OUT 0.0 W  VOLT 16.03 V\r\n"));
+    }
+
+    #[test]
+    fn diagnostics_telemetry_missing_values_are_dashes() {
+        let sample = engage_ipc::BatteryTelemetry {
+            rate_mw: 12_000,
+            voltage_mv: 0,
+            charge_mw: None,
+            discharge_mw: Some(12_000),
+        };
+        assert_eq!(
+            super::telemetry_summary(Some(&sample)),
+            "IN —  OUT 12.0 W  VOLT —"
+        );
+        assert_eq!(super::telemetry_summary(None), "not reported");
+    }
+
+    #[test]
+    fn telemetry_is_enabled_by_default() {
+        assert!(super::TELEMETRY_ENABLED.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
