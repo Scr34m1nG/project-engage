@@ -5,5 +5,5 @@ fn main() {
     let (charge_mw, discharge_mw, voltage_mv) = conn
         .query_battery_status()
         .expect("query BatteryStatus");
-    println!("charge={charge_mw} mW discharge={discharge_mw} mW voltage={voltage_mv} mV");
+    println!("charge={charge_mw:?} mW discharge={discharge_mw:?} mW voltage={voltage_mv} mV");
 }

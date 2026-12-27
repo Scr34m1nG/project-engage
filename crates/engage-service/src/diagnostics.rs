@@ -4,7 +4,7 @@
 //! releases it, and only then reads the service log file or queries the OS —
 //! a slow disk or WMI provider must never block hardware control.
 
-use engage_ipc::{AppConfig, DEFAULT_CONFIG_PATH, DiagnosticsSnapshot};
+use engage_ipc::{AppConfig, BatteryTelemetry, DEFAULT_CONFIG_PATH, DiagnosticsSnapshot};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -44,6 +44,7 @@ pub fn build_snapshot(
     config: &AppConfig,
     events: Vec<String>,
     service_log: Vec<String>,
+    telemetry: Option<BatteryTelemetry>,
 ) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -55,6 +56,7 @@ pub fn build_snapshot(
         config_json: serde_json::to_string(config).unwrap_or_default(),
         events,
         service_log,
+        telemetry,
     }
 }
 
@@ -87,6 +89,12 @@ mod tests {
 
     #[test]
     fn snapshot_carries_versions_os_controller_config_events_and_log() {
+        let telemetry = BatteryTelemetry {
+            rate_mw: 0,
+            voltage_mv: 16034,
+            charge_mw: Some(0),
+            discharge_mw: Some(0),
+        };
         let snap = build_snapshot(
             "Microsoft Windows 11 (build 26300)",
             "Acer",
@@ -95,6 +103,7 @@ mod tests {
             &AppConfig::default(),
             vec!["limit applied 80%".to_string()],
             vec!["[engage-service] Entering Win32 Event Loop".to_string()],
+            Some(telemetry),
         );
         assert_eq!(snap.app_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(snap.service_version, env!("CARGO_PKG_VERSION"));
@@ -106,6 +115,22 @@ mod tests {
         assert!(snap.config_json.contains("\"active_limit\":80"));
         assert_eq!(snap.events, vec!["limit applied 80%"]);
         assert_eq!(snap.service_log, vec!["[engage-service] Entering Win32 Event Loop"]);
+        assert_eq!(snap.telemetry, Some(telemetry));
+    }
+
+    #[test]
+    fn snapshot_without_telemetry_carries_none() {
+        let snap = build_snapshot(
+            "Microsoft Windows 11 (build 26300)",
+            "Acer",
+            "Nitro AN515-45",
+            "FixedToggleWithHysteresis",
+            &AppConfig::default(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(snap.telemetry, None);
     }
 
     #[test]

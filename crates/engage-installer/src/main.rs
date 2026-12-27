@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Project Engage - Installer (v2.0.0).
+//! Project Engage - Installer (v2.1.0).
 //!
 //! Single-file installer. UAC appears exactly once: the self-elevation at the
 //! start. Everything after it is silent (every child process is spawned with
@@ -712,10 +712,10 @@ mod tests {
 
     #[test]
     fn arp_values_carry_version_install_location_and_quoted_uninstall_string() {
-        let values = arp_values(Path::new(r"C:\Program Files\ProjectEngage"), "2.0.0", 1234);
+        let values = arp_values(Path::new(r"C:\Program Files\ProjectEngage"), "2.1.0", 1234);
         let map: std::collections::HashMap<&str, String> = values.into_iter().collect();
         assert_eq!(map["DisplayName"], "Project Engage");
-        assert_eq!(map["DisplayVersion"], "2.0.0");
+        assert_eq!(map["DisplayVersion"], "2.1.0");
         assert_eq!(map["Publisher"], "Project Engage");
         assert_eq!(map["InstallLocation"], r"C:\Program Files\ProjectEngage");
         assert_eq!(map["EstimatedSize"], "1234");

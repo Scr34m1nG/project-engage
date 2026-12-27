@@ -6,9 +6,9 @@
 
 use super::{
     child, create_font, draw_button, draw_text, fill, fill_bordered, layout::{mul_div, Rect},
-    palette, set_font, set_text, set_visible, HIGH_CONTRAST,
+    set_font, set_text, set_visible,
 };
-use crate::sampler;
+use crate::{sampler, theme};
 use engage_ipc::ScheduleStatus;
 use std::ffi::c_void;
 use std::ptr;
@@ -19,7 +19,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetSysColorBrush, InvalidateRect,
-    SetBkColor, SetTextColor, COLOR_WINDOW, DT_CENTER, DT_RIGHT, HBRUSH, HDC, HFONT,
+    RedrawWindow, SetBkColor, SetTextColor, COLOR_WINDOW, DT_CENTER, DT_RIGHT, HBRUSH, HDC, HFONT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -32,13 +33,13 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowRect, LoadCursorW,
-    MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CBS_DROPDOWNLIST, GW_OWNER, HMENU, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, GW_OWNER, HMENU, IDC_ARROW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const CLASS: PCWSTR = w!("EngageScheduleClass");
@@ -327,7 +328,7 @@ impl Controls {
         status: Option<ScheduleStatus>,
     ) -> Self {
         let fonts = create_fonts(dpi);
-        let paper_brush = CreateSolidBrush(super::PAPER);
+        let paper_brush = CreateSolidBrush(theme::palette().paper);
 
         let enable = child(
             parent,
@@ -684,18 +685,43 @@ unsafe fn relayout(hwnd: HWND) {
     let _ = InvalidateRect(hwnd, None, false);
 }
 
+pub fn notify_theme_changed() {
+    if let Some(hwnd) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(hwnd, theme::WM_APP_THEME, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn apply_theme_to_controls(hwnd: HWND) {
+    let raw = CONTROLS.load(Ordering::SeqCst);
+    if !raw.is_null() {
+        let controls = &mut *raw;
+        let brush = CreateSolidBrush(theme::palette().paper);
+        let old = std::mem::replace(&mut controls.paper_brush, brush);
+        let _ = DeleteObject(old);
+    }
+    let _ = RedrawWindow(
+        hwnd,
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
+    );
+}
+
 unsafe fn paint_dialog(hdc: HDC, hwnd: HWND) {
-    let l = compute(super::dpi_of(hwnd));
-    let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
-    let border = mul_div(BORDER, super::dpi_of(hwnd));
-    let line = mul_div(1, super::dpi_of(hwnd));
+    let dpi = super::dpi_of(hwnd);
+    let l = compute(dpi);
+    let p = theme::palette();
+    let border = mul_div(BORDER, dpi);
+    let line = mul_div(1, dpi);
 
     fill(hdc, &l.window, p.paper);
     fill(hdc, &l.shadow, p.ink);
     fill(hdc, &l.card, p.ink);
     fill(hdc, &l.content, p.paper);
     fill(hdc, &l.rule, p.ink);
-    fill_bordered(hdc, &l.title_block, p.yellow, p.ink, border);
+    fill_bordered(hdc, &l.title_block, p.accent, p.ink, border);
     fill(
         hdc,
         &Rect {
@@ -712,7 +738,7 @@ unsafe fn paint_dialog(hdc: HDC, hwnd: HWND) {
         return;
     }
     let fonts = &(*raw).fonts;
-    draw_text(hdc, &l.title_block, "SCHEDULE", fonts.title, p.ink, DT_CENTER);
+    draw_text(hdc, &l.title_block, "SCHEDULE", fonts.title, p.white, DT_CENTER);
     draw_text(hdc, &l.subtitle, "DAILY WINDOW", fonts.label, p.ink, DT_RIGHT);
 }
 
@@ -750,14 +776,14 @@ unsafe extern "system" fn dialog_wnd_proc(
         }
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
+            let p = theme::palette();
             match dis.CtlID as usize {
                 ID_SAVE => {
-                    draw_button(dis, "SAVE", p.orange);
+                    draw_button(dis, "SAVE", p.accent, p.white);
                     LRESULT(1)
                 }
                 ID_CANCEL => {
-                    draw_button(dis, "CANCEL", p.paper);
+                    draw_button(dis, "CANCEL", p.paper, p.ink);
                     LRESULT(1)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -766,21 +792,9 @@ unsafe extern "system" fn dialog_wnd_proc(
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
             let raw = CONTROLS.load(Ordering::SeqCst);
-            let error_hwnd = if raw.is_null() {
-                0
-            } else {
-                (*raw).error.0 as isize
-            };
-            let high = HIGH_CONTRAST.load(Ordering::Relaxed);
-            let p = palette(high);
-            SetTextColor(
-                hdc,
-                if wparam.0 as isize == error_hwnd {
-                    p.red
-                } else {
-                    p.ink
-                },
-            );
+            let high = theme::is_high_contrast();
+            let p = theme::palette();
+            SetTextColor(hdc, p.ink);
             SetBkColor(hdc, p.paper);
             let brush = if high || raw.is_null() {
                 GetSysColorBrush(COLOR_WINDOW)
@@ -809,6 +823,16 @@ unsafe extern "system" fn dialog_wnd_proc(
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             relayout(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if theme::on_setting_change(wparam.0, lparam.0) {
+                apply_theme_to_controls(hwnd);
+            }
+            LRESULT(0)
+        }
+        msg if msg == theme::WM_APP_THEME => {
+            apply_theme_to_controls(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

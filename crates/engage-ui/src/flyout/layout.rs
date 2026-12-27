@@ -4,10 +4,10 @@
 //! host. All source values are pixels at 96 DPI and are scaled with
 //! `MulDiv` rounding (nearest, halves up).
 //!
-//! Window = 3 px card border + 400x500 content + 6 px hard shadow = 412x512.
+//! Window = 3 px card border + 400x600 content + 6 px hard shadow = 412x612.
 
 pub const CONTENT_WIDTH: i32 = 400;
-pub const CONTENT_HEIGHT: i32 = 572;
+pub const CONTENT_HEIGHT: i32 = 600;
 pub const BORDER: i32 = 3;
 pub const SHADOW: i32 = 6;
 pub const WINDOW_WIDTH: i32 = CONTENT_WIDTH + BORDER * 2 + SHADOW;
@@ -19,6 +19,7 @@ const GAP: i32 = 12;
 const HEADER_HEIGHT: i32 = 44;
 const HERO_HEIGHT: i32 = 92;
 const GRID_ROW_HEIGHT: i32 = 36;
+const TELEMETRY_HEIGHT: i32 = 28;
 const HEALTH_HEIGHT: i32 = 28;
 const SCHEDULE_HEIGHT: i32 = 44;
 const CONTROL_ROW_HEIGHT: i32 = 44;
@@ -83,7 +84,13 @@ pub struct Layout {
     pub grid_labels: [[Rect; 2]; 4],
     pub grid_values: [[Rect; 2]; 4],
     pub grid_rule: Rect,
-    /// Health strip attached directly under the data grid.
+    /// Four-cell telemetry strip attached directly under the data grid.
+    pub telemetry: Rect,
+    pub telemetry_cells: [Rect; 4],
+    pub telemetry_labels: [Rect; 2],
+    pub telemetry_values: [Rect; 2],
+    pub telemetry_wide_value: Rect,
+    /// Health strip attached under the telemetry strip.
     pub health: Rect,
     pub health_cells: [Rect; 4],
     pub health_labels: [Rect; 4],
@@ -249,9 +256,63 @@ pub fn compute(dpi: u32) -> Layout {
         h: s(3),
     };
 
-    let health = Rect {
+    let telemetry = Rect {
         x: grid.x,
         y: grid.bottom(),
+        w: grid.w,
+        h: s(TELEMETRY_HEIGHT),
+    };
+    let bounds = [
+        telemetry.x,
+        telemetry.x + s(96),
+        telemetry.x + s(184),
+        telemetry.x + s(296),
+        telemetry.right(),
+    ];
+    let telemetry_cells = [0, 1, 2, 3].map(|i| Rect {
+        x: bounds[i],
+        y: telemetry.y,
+        w: bounds[i + 1] - bounds[i],
+        h: telemetry.h,
+    });
+    let telemetry_labels = [
+        Rect {
+            x: telemetry.x + s(6),
+            y: telemetry.y,
+            w: s(86),
+            h: telemetry.h,
+        },
+        Rect {
+            x: telemetry.x + s(190),
+            y: telemetry.y,
+            w: s(102),
+            h: telemetry.h,
+        },
+    ];
+    let telemetry_values = [
+        Rect {
+            x: telemetry.x + s(102),
+            y: telemetry.y,
+            w: s(78),
+            h: telemetry.h,
+        },
+        Rect {
+            x: telemetry.x + s(302),
+            y: telemetry.y,
+            w: s(94),
+            h: telemetry.h,
+        },
+    ];
+    let telemetry_wide_value = Rect {
+        x: telemetry.x + s(102),
+        y: telemetry.y,
+        w: s(286),
+        h: telemetry.h,
+    };
+
+    let health = Rect {
+        x: grid.x,
+        y: telemetry.bottom(),
         w: grid.w,
         h: s(HEALTH_HEIGHT),
     };
@@ -414,6 +475,11 @@ pub fn compute(dpi: u32) -> Layout {
         grid_labels,
         grid_values,
         grid_rule,
+        telemetry,
+        telemetry_cells,
+        telemetry_labels,
+        telemetry_values,
+        telemetry_wide_value,
         health,
         health_cells,
         health_labels,
@@ -454,6 +520,7 @@ mod tests {
             l.state,
             l.power,
             l.grid,
+            l.telemetry,
             l.health,
             l.schedule,
             l.schedule_state,
@@ -478,6 +545,10 @@ mod tests {
         for row in &l.grid_values {
             rects.extend_from_slice(row);
         }
+        rects.extend_from_slice(&l.telemetry_cells);
+        rects.extend_from_slice(&l.telemetry_labels);
+        rects.extend_from_slice(&l.telemetry_values);
+        rects.push(l.telemetry_wide_value);
         rects.extend_from_slice(&l.health_cells);
         rects.extend_from_slice(&l.health_labels);
         rects.extend_from_slice(&l.health_values);
@@ -488,13 +559,26 @@ mod tests {
     #[test]
     fn window_and_shadow_geometry_at_96_dpi() {
         let l = compute(96);
-        assert_eq!((l.window.w, l.window.h), (412, 584));
-        assert_eq!((l.card.w, l.card.h), (406, 578));
-        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 578 });
-        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 572 });
+        assert_eq!((l.window.w, l.window.h), (412, 612));
+        assert_eq!((l.card.w, l.card.h), (406, 606));
+        assert_eq!(l.shadow, Rect { x: 6, y: 6, w: 406, h: 606 });
+        assert_eq!(l.content, Rect { x: 3, y: 3, w: 400, h: 600 });
         assert_eq!(l.shadow.right(), l.window.w);
         assert_eq!(l.shadow.bottom(), l.window.h);
         assert_eq!(l.margin, 8);
+    }
+
+    #[test]
+    fn window_sizes_at_all_dpis() {
+        for (dpi, expected) in [
+            (96, (412, 612)),
+            (120, (516, 766)),
+            (144, (618, 918)),
+            (192, (824, 1224)),
+        ] {
+            let l = compute(dpi);
+            assert_eq!((l.window.w, l.window.h), expected, "window at {dpi} dpi");
+        }
     }
 
     #[test]
@@ -519,7 +603,16 @@ mod tests {
     fn layout_rows_do_not_overlap() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
-            let sections = [l.header, l.hero, l.grid, l.health, l.schedule, l.controls, l.info];
+            let sections = [
+                l.header,
+                l.hero,
+                l.grid,
+                l.telemetry,
+                l.health,
+                l.schedule,
+                l.controls,
+                l.info,
+            ];
             for (i, a) in sections.iter().enumerate() {
                 for b in &sections[i + 1..] {
                     assert!(!a.overlaps(b), "sections overlap at {dpi} dpi");
@@ -554,12 +647,84 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_strip_attaches_to_the_grid_and_tiles() {
+        let l = compute(96);
+        assert_eq!(l.telemetry, Rect { x: 3, y: 319, w: 400, h: 28 });
+        let widths: Vec<i32> = l.telemetry_cells.iter().map(|c| c.w).collect();
+        assert_eq!(widths, vec![96, 88, 112, 104]);
+        assert_eq!(l.telemetry_cells[0].x, l.telemetry.x);
+        assert_eq!(l.telemetry_cells[3].right(), l.telemetry.right());
+        // Window coordinates are content-local + 3.
+        assert_eq!(
+            l.telemetry_labels,
+            [
+                Rect { x: 9, y: 319, w: 86, h: 28 },
+                Rect { x: 193, y: 319, w: 102, h: 28 }
+            ]
+        );
+        assert_eq!(
+            l.telemetry_values,
+            [
+                Rect { x: 105, y: 319, w: 78, h: 28 },
+                Rect { x: 305, y: 319, w: 94, h: 28 }
+            ]
+        );
+        assert_eq!(
+            l.telemetry_wide_value,
+            Rect { x: 105, y: 319, w: 286, h: 28 }
+        );
+
+        for dpi in [96, 120, 144, 192] {
+            let l = compute(dpi);
+            assert_eq!(l.telemetry.x, l.grid.x);
+            assert_eq!(l.telemetry.w, l.grid.w);
+            assert_eq!(l.telemetry.y, l.grid.bottom());
+            assert_eq!(l.telemetry.h, mul_div(TELEMETRY_HEIGHT, dpi));
+            assert_eq!(l.health.y, l.telemetry.bottom());
+            assert_eq!(
+                l.health.bottom(),
+                l.health.y + mul_div(HEALTH_HEIGHT, dpi)
+            );
+            let dividers = [l.telemetry.x + mul_div(96, dpi)];
+            assert_eq!(l.telemetry_cells[1].x, l.telemetry.x + mul_div(96, dpi));
+            assert_eq!(l.telemetry_cells[2].x, l.telemetry.x + mul_div(184, dpi));
+            assert_eq!(l.telemetry_cells[3].x, l.telemetry.x + mul_div(296, dpi));
+            assert_eq!(dividers[0], l.telemetry_cells[1].x);
+            for (i, cell) in l.telemetry_cells.iter().enumerate() {
+                assert!(cell.y >= l.telemetry.y && cell.bottom() <= l.telemetry.bottom());
+                if i > 0 {
+                    assert_eq!(cell.x, l.telemetry_cells[i - 1].right());
+                }
+            }
+            let rects = [
+                l.telemetry_labels[0],
+                l.telemetry_labels[1],
+                l.telemetry_values[0],
+                l.telemetry_values[1],
+                l.telemetry_wide_value,
+            ];
+            for rect in rects {
+                assert!(rect.x >= l.telemetry.x, "strip text left at {dpi}");
+                assert!(rect.y >= l.telemetry.y, "strip text top at {dpi}");
+                assert!(rect.right() <= l.telemetry.right(), "strip text right at {dpi}");
+                assert!(rect.bottom() <= l.telemetry.bottom(), "strip text bottom at {dpi}");
+                assert_eq!(rect.h, l.telemetry.h);
+            }
+            assert!(l.telemetry_labels[0].right() <= l.telemetry_cells[1].x);
+            assert!(l.telemetry_values[0].right() <= l.telemetry_cells[2].x);
+            assert!(l.telemetry_labels[1].right() <= l.telemetry_cells[3].x);
+            assert!(l.telemetry_values[1].right() <= l.telemetry.right());
+            assert!(l.telemetry_wide_value.right() <= l.telemetry.right());
+        }
+    }
+
+    #[test]
     fn health_strip_attaches_to_the_grid_and_tiles() {
         for dpi in [96, 120, 144, 192] {
             let l = compute(dpi);
             assert_eq!(l.health.x, l.grid.x);
             assert_eq!(l.health.w, l.grid.w);
-            assert_eq!(l.health.y, l.grid.bottom());
+            assert_eq!(l.health.y, l.telemetry.bottom());
             assert_eq!(l.health_cells[0].x, l.health.x);
             assert_eq!(l.health_cells[3].right(), l.health.right());
             for (i, cell) in l.health_cells.iter().enumerate() {
@@ -650,7 +815,11 @@ mod tests {
     #[test]
     fn slider_row_numbers_at_96_dpi() {
         let l = compute(96);
-        assert_eq!(l.window, Rect { x: 0, y: 0, w: 412, h: 584 });
+        assert_eq!(l.window, Rect { x: 0, y: 0, w: 412, h: 612 });
+        assert_eq!(l.controls, Rect { x: 3, y: 431, w: 400, h: 132 });
+        assert_eq!(l.controls_rule, Rect { x: 3, y: 425, w: 400, h: 3 });
+        assert_eq!(l.info_rule, Rect { x: 3, y: 569, w: 400, h: 3 });
+        assert_eq!(l.info, Rect { x: 3, y: 575, w: 400, h: 20 });
         assert_eq!(l.slider, Rect { x: 124, y: l.slider.y, w: 207, h: 24 });
         assert_eq!(l.slider_value, Rect { x: 335, y: l.slider.y, w: 64, h: 24 });
         assert_eq!(l.limit_note, Rect { x: 124, y: l.controls.y + 3, w: 275, h: 13 });
@@ -662,20 +831,21 @@ mod tests {
     #[test]
     fn anchor_clamps_into_work_area() {
         let work = Rect { x: 0, y: 0, w: 1920, h: 1032 };
-        assert_eq!(anchor((412, 512), 8, work), (1500, 512));
+        assert_eq!(anchor((412, 612), 8, work), (1500, 412));
 
         let tall = Rect { x: 0, y: 0, w: 1920, h: 1040 };
-        assert_eq!(anchor((824, 1024), 16, tall), (1080, 0));
+        // Option B at 200%: 824x1224 clamps to the top; the 184 px bottom
+        // overflow is the recorded known limit (no scrollbars).
+        assert_eq!(anchor((824, 1224), 16, tall), (1080, 0));
+        assert_eq!(1224 - 1040, 184);
 
         let short = Rect { x: 0, y: 0, w: 1920, h: 1030 };
-        assert_eq!(anchor((824, 1024), 16, short), (1080, 0));
+        assert_eq!(anchor((824, 1224), 16, short), (1080, 0));
 
         let offset = Rect { x: 100, y: 50, w: 800, h: 600 };
-        assert_eq!(anchor((412, 512), 8, offset), (480, 130));
+        assert_eq!(anchor((412, 612), 8, offset), (480, 50));
 
-        // 200% sheet is 1080 px tall; a 1040 px work area clamps it to the top
-        // instead of dropping it off-screen.
         let low_work = Rect { x: 0, y: 0, w: 1920, h: 1040 };
-        assert_eq!(anchor((824, 1080), 16, low_work), (1080, 0));
+        assert_eq!(anchor((824, 1224), 16, low_work), (1080, 0));
     }
 }

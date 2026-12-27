@@ -57,7 +57,12 @@ function Invoke-PipeExchange {
         $writer.AutoFlush = $true
         $writer.WriteLine($json)
 
-        $reader = [System.IO.StreamReader]::new($client, [System.Text.UTF8Encoding]::new($false))
+        $reader = [System.IO.StreamReader]::new(
+            $client,
+            [System.Text.UTF8Encoding]::new($false),
+            $false,
+            65536
+        )
         $pending = $reader.ReadLineAsync()
         if (-not $pending.Wait($TimeoutMs)) {
             throw "Timed out after $TimeoutMs ms waiting for a reply to $json"
@@ -166,13 +171,16 @@ switch ($verb) {
     'diagnostics' {
         $request = @{ type = 'GetDiagnostics' }
     }
+    'telemetry' {
+        $request = @{ type = 'GetTelemetry' }
+    }
     'experimental' {
         if ($argv.Count -ne 2) { throw 'Usage: experimental <on|off>' }
         $request = @{ type = 'SetExperimentalVendors'; payload = @{ enabled = (ConvertTo-Bool $argv[1]) } }
     }
     default {
-        throw "Unknown command '$Command'. Use: status | set-limit <n> | one-shot <on|off> | schedule-disable | schedule-set <startHH:mm> <endHH:mm> <target> <restore> | diagnostics | experimental <on|off>"
+        throw "Unknown command '$Command'. Use: status | set-limit <n> | one-shot <on|off> | schedule-disable | schedule-set <startHH:mm> <endHH:mm> <target> <restore> | diagnostics | telemetry | experimental <on|off>"
     }
 }
 
-Send-Request -Request $request -ReadOnly:($verb -in @('status', 'diagnostics'))
+Send-Request -Request $request -ReadOnly:($verb -in @('status', 'diagnostics', 'telemetry'))

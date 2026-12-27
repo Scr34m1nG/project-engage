@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Project Engage - Uninstaller (v2.0.0).
+//! Project Engage - Uninstaller (v2.1.0).
 //!
 //! Explicit admin action: beside the installer this is the only other place
 //! UAC may appear. Everything runs hidden (CREATE_NO_WINDOW on every child
