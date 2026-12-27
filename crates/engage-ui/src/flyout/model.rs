@@ -95,13 +95,6 @@ pub enum ChipTone {
     Unsupported,
 }
 
-impl ChipTone {
-    /// Yellow and gray chips take ink text; the rest take paper text.
-    pub fn dark_text(self) -> bool {
-        matches!(self, ChipTone::OnBattery | ChipTone::Unsupported)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataField {
     pub label: &'static str,
@@ -758,7 +751,6 @@ mod tests {
 
         assert_eq!(vm.chip_text, "PROTECTED");
         assert_eq!(vm.chip_tone, ChipTone::Protected);
-        assert!(!vm.chip_tone.dark_text());
         assert_eq!(vm.percent_text, "78%");
         assert_eq!(vm.limit_text, "LIMIT 80%");
         assert_eq!(vm.state_text, "PROTECTED AT 80%");
@@ -913,7 +905,6 @@ mod tests {
 
         assert_eq!(vm.chip_text, "UNSUPPORTED");
         assert_eq!(vm.chip_tone, ChipTone::Unsupported);
-        assert!(vm.chip_tone.dark_text());
         assert_eq!(vm.rows[1].right.value, "SIMULATED");
         assert_eq!(vm.rows[2].left.value, "NOT SUPPORTED");
         assert_eq!(vm.limit_text, "LIMIT N/A");
@@ -1302,7 +1293,6 @@ mod tests {
 
         assert_eq!(vm.chip_text, "ON BATTERY");
         assert_eq!(vm.chip_tone, ChipTone::OnBattery);
-        assert!(vm.chip_tone.dark_text());
         assert_eq!(vm.state_text, "ON BATTERY / LIMIT 80%");
         assert_eq!(vm.power_text, "ON BATTERY");
         assert_eq!(vm.rows[0].left.value, "ON BATTERY");
@@ -1634,7 +1624,6 @@ mod tests {
 
         assert_eq!(vm.chip_text, "EXPERIMENTAL");
         assert_eq!(vm.chip_tone, ChipTone::Unsupported);
-        assert!(vm.chip_tone.dark_text());
         assert_eq!(vm.limit_kind, LimitKind::Static);
         assert_eq!(vm.limit_note, EXPERIMENTAL_NOTE);
         assert_eq!(vm.limit_note, "EXPERIMENTAL VENDOR — NOT VERIFIED");

@@ -12,6 +12,7 @@ mod flyout;
 mod ipc_client;
 mod platform;
 mod sampler;
+mod theme;
 
 use autostart::{is_autostart_enabled, set_autostart_enabled};
 use flyout::model;
@@ -249,6 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Warm the autostart cache once at startup: the flyout, menu, and tooltip
     // then read only the atomic, never the registry.
     let _ = is_autostart_enabled();
+    theme::init();
 
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null())?;

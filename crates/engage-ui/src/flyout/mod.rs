@@ -12,6 +12,7 @@ mod schedule;
 
 use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::sampler;
+use crate::theme;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, Ordering};
@@ -21,9 +22,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, EndPaint,
-    FillRect, GetSysColor, GetSysColorBrush, InvalidateRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, DRAW_TEXT_FORMAT, DT_CENTER, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, TRANSPARENT,
+    FillRect, GetSysColorBrush, InvalidateRect, RedrawWindow, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, COLOR_WINDOW, DRAW_TEXT_FORMAT, DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, HDC, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
@@ -32,7 +33,6 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::System::Time::{
     GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
 };
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBS_AUTOTICKS, TBS_HORZ,
     TBM_SETLINESIZE, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGE, TBM_SETTICFREQ, BST_CHECKED,
@@ -44,14 +44,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, IsChild, IsWindowVisible,
-    LoadCursorW, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_AUTORADIOBUTTON, BS_OWNERDRAW, HMENU, IDC_ARROW, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_HSCROLL, WM_KEYDOWN, WM_PAINT, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_USER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_OWNERDRAW, HMENU, IDC_ARROW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_GETFONT, WM_HSCROLL, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_USER,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("EngageCyberFlyoutClass");
@@ -74,16 +74,6 @@ const TBM_GETPOS: u32 = WM_USER;
 const DEFAULT_CHARSET: u32 = 1;
 const CLEARTYPE_QUALITY: u32 = 5;
 
-const PAPER: COLORREF = COLORREF(0x00F2F7F7);
-const INK: COLORREF = COLORREF(0x00111111);
-const BLUE: COLORREF = COLORREF(0x00FF5700);
-const ORANGE: COLORREF = COLORREF(0x001F5AFF);
-const YELLOW: COLORREF = COLORREF(0x0000E5FF);
-const GREEN: COLORREF = COLORREF(0x005A8700);
-const RED: COLORREF = COLORREF(0x00202DD9);
-const GRAY: COLORREF = COLORREF(0x006B6B6B);
-const WHITE: COLORREF = COLORREF(0x00FFFFFF);
-
 /// A tray click that just closed the flyout through focus loss must not reopen
 /// it; the activation change and the tray notification belong to one click.
 const TRAY_CLICK_GUARD_MS: u64 = 400;
@@ -91,7 +81,6 @@ const TRAY_CLICK_GUARD_MS: u64 = 400;
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static CONTROLS: AtomicPtr<Controls> = AtomicPtr::new(ptr::null_mut());
 static CLOSED_BY_FOCUS_MS: AtomicU64 = AtomicU64::new(0);
-static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static REPAIR_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// Longest paint since the sampler last read it (microseconds). Written by
 /// WM_PAINT only; the sampler thread logs it when `PROJECTENGAGE_PAINT_LOG`
@@ -110,18 +99,6 @@ struct HeaderState {
     chip_text: String,
     tone: model::ChipTone,
     version: String,
-}
-
-struct Palette {
-    paper: COLORREF,
-    ink: COLORREF,
-    blue: COLORREF,
-    orange: COLORREF,
-    yellow: COLORREF,
-    green: COLORREF,
-    red: COLORREF,
-    gray: COLORREF,
-    white: COLORREF,
 }
 
 struct Fonts {
@@ -167,7 +144,7 @@ struct Controls {
 impl Controls {
     unsafe fn new(parent: HWND, instance: HINSTANCE, layout: &layout::Layout, dpi: u32) -> Self {
         let fonts = create_fonts(dpi);
-        let paper_brush = CreateSolidBrush(PAPER);
+        let paper_brush = CreateSolidBrush(theme::palette().paper);
         let text_style = WS_CHILD
             | WS_VISIBLE
             | WINDOW_STYLE(SS_LEFT.0 | SS_NOPREFIX.0 | SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0);
@@ -412,7 +389,7 @@ unsafe fn create_window() {
         Ok(module) => module.into(),
         Err(_) => return,
     };
-    HIGH_CONTRAST.store(high_contrast_on(), Ordering::SeqCst);
+    unsafe { theme::refresh() };
     init_common_controls();
 
     let class = WNDCLASSW {
@@ -894,57 +871,29 @@ unsafe fn init_common_controls() {
     let _ = InitCommonControlsEx(&icc);
 }
 
-unsafe fn high_contrast_on() -> bool {
-    let mut hc = HIGHCONTRASTW::default();
-    hc.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
-    let ok = SystemParametersInfoW(
-        SPI_GETHIGHCONTRAST,
-        hc.cbSize,
-        Some(&mut hc as *mut _ as *mut c_void),
-        Default::default(),
+pub fn notify_theme_changed() {
+    if let Some(hwnd) = FlyoutWindow::hwnd() {
+        unsafe {
+            let _ = PostMessageW(hwnd, theme::WM_APP_THEME, WPARAM(0), LPARAM(0));
+        }
+    }
+    schedule::notify_theme_changed();
+}
+
+unsafe fn apply_theme_to_controls(hwnd: HWND) {
+    let raw = CONTROLS.load(Ordering::SeqCst);
+    if !raw.is_null() {
+        let controls = &mut *raw;
+        let brush = CreateSolidBrush(theme::palette().paper);
+        let old = std::mem::replace(&mut controls.paper_brush, brush);
+        let _ = DeleteObject(old);
+    }
+    let _ = RedrawWindow(
+        hwnd,
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
     );
-    ok.is_ok() && (hc.dwFlags.0 & HCF_HIGHCONTRASTON.0) != 0
-}
-
-unsafe fn palette(high_contrast: bool) -> Palette {
-    if high_contrast {
-        let paper = COLORREF(GetSysColor(COLOR_WINDOW));
-        let ink = COLORREF(GetSysColor(COLOR_WINDOWTEXT));
-        Palette {
-            paper,
-            ink,
-            blue: ink,
-            orange: ink,
-            yellow: paper,
-            green: ink,
-            red: ink,
-            gray: paper,
-            white: paper,
-        }
-    } else {
-        Palette {
-            paper: PAPER,
-            ink: INK,
-            blue: BLUE,
-            orange: ORANGE,
-            yellow: YELLOW,
-            green: GREEN,
-            red: RED,
-            gray: GRAY,
-            white: WHITE,
-        }
-    }
-}
-
-fn tone_color(tone: model::ChipTone, p: &Palette) -> COLORREF {
-    match tone {
-        model::ChipTone::Protected => p.green,
-        model::ChipTone::Charging => p.blue,
-        model::ChipTone::OneShot => p.orange,
-        model::ChipTone::OnBattery => p.yellow,
-        model::ChipTone::Offline => p.red,
-        model::ChipTone::Unsupported => p.gray,
-    }
 }
 
 fn win_rect(rect: &layout::Rect) -> RECT {
@@ -1000,10 +949,11 @@ unsafe fn draw_text(
 }
 
 unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
-    let l = layout::compute(dpi_of(hwnd));
-    let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
-    let line = layout::mul_div(1, dpi_of(hwnd));
-    let border = layout::mul_div(layout::BORDER, dpi_of(hwnd));
+    let dpi = dpi_of(hwnd);
+    let l = layout::compute(dpi);
+    let p = theme::palette();
+    let line = layout::mul_div(1, dpi);
+    let border = layout::mul_div(layout::BORDER, dpi);
 
     fill(hdc, &l.window, p.paper);
     fill(hdc, &l.shadow, p.ink);
@@ -1156,22 +1106,22 @@ unsafe fn paint_sheet(hdc: HDC, hwnd: HWND) {
         version: model::version_text(""),
     });
 
-    fill_bordered(hdc, &l.title_block, p.yellow, p.ink, border);
-    draw_text(hdc, &l.title_block, "PROJECT ENGAGE", fonts.title, p.ink, DT_CENTER);
+    fill_bordered(hdc, &l.title_block, p.accent, p.ink, border);
+    draw_text(hdc, &l.title_block, "PROJECT ENGAGE", fonts.title, p.white, DT_CENTER);
     draw_text(hdc, &l.version, &header.version, fonts.version, p.ink, DT_RIGHT);
 
-    fill_bordered(hdc, &l.chip, tone_color(header.tone, &p), p.ink, border);
-    let chip_text = if header.tone.dark_text() { p.ink } else { p.white };
-    draw_text(hdc, &l.chip, &header.chip_text, fonts.chip, chip_text, DT_CENTER);
+    let chip = theme::chip_form(header.tone, &p);
+    fill_bordered(hdc, &l.chip, chip.fill, chip.border, border);
+    draw_text(hdc, &l.chip, &header.chip_text, fonts.chip, chip.label, DT_CENTER);
 
     if !REPAIR_VISIBLE.load(Ordering::SeqCst) {
-        fill_bordered(hdc, &l.limit_label, p.yellow, p.ink, border);
+        fill_bordered(hdc, &l.limit_label, p.surface, p.ink, border);
         draw_text(hdc, &l.limit_label, "CHARGE LIMIT", fonts.label, p.ink, DT_CENTER);
     }
 }
 
-unsafe fn draw_button(dis: &DRAWITEMSTRUCT, label: &str, fill: COLORREF) {
-    let p = palette(HIGH_CONTRAST.load(Ordering::Relaxed));
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT, label: &str, fill: COLORREF, label_color: COLORREF) {
+    let p = theme::palette();
     let item = layout::Rect {
         x: dis.rcItem.left,
         y: dis.rcItem.top,
@@ -1181,7 +1131,7 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT, label: &str, fill: COLORREF) {
     let border = layout::mul_div(layout::BORDER, dpi_of(dis.hwndItem));
     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
     let fill_color = if pressed { p.ink } else { fill };
-    let text_color = if pressed { p.paper } else { p.ink };
+    let text_color = if pressed { p.paper } else { label_color };
 
     fill_bordered(dis.hDC, &item, fill_color, p.ink, border);
 
@@ -1317,13 +1267,13 @@ unsafe extern "system" fn flyout_wnd_proc(
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             match dis.CtlID as usize {
                 ID_REPAIR => {
-                    let fill = palette(HIGH_CONTRAST.load(Ordering::Relaxed)).orange;
-                    draw_button(dis, REPAIR_LABEL, fill);
+                    let p = theme::palette();
+                    draw_button(dis, REPAIR_LABEL, p.accent, p.white);
                     LRESULT(1)
                 }
                 ID_SET_SCHEDULE => {
-                    let fill = palette(HIGH_CONTRAST.load(Ordering::Relaxed)).paper;
-                    draw_button(dis, "SET SCHEDULE", fill);
+                    let p = theme::palette();
+                    draw_button(dis, "SET SCHEDULE", p.paper, p.ink);
                     LRESULT(1)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1331,8 +1281,8 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
-            let high = HIGH_CONTRAST.load(Ordering::Relaxed);
-            let p = palette(high);
+            let high = theme::is_high_contrast();
+            let p = theme::palette();
             SetTextColor(hdc, p.ink);
             SetBkColor(hdc, p.paper);
             let brush = if high {
@@ -1360,9 +1310,9 @@ unsafe extern "system" fn flyout_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
-                HIGH_CONTRAST.store(high_contrast_on(), Ordering::SeqCst);
-                let _ = InvalidateRect(hwnd, None, false);
+            if theme::on_setting_change(wparam.0, lparam.0) {
+                apply_theme_to_controls(hwnd);
+                schedule::notify_theme_changed();
             }
             LRESULT(0)
         }
@@ -1406,6 +1356,10 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         msg if msg == sampler::WM_APP_DIAGNOSTICS => {
             refresh_controls();
+            LRESULT(0)
+        }
+        msg if msg == theme::WM_APP_THEME => {
+            apply_theme_to_controls(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
