@@ -1037,7 +1037,7 @@ mod tests {
         assert!(!vm.one_shot_visible);
         assert!(vm.repair_visible);
         assert!(vm.autostart_checked);
-        assert_eq!(vm.version_text, "v2.0.0");
+        assert_eq!(vm.version_text, "v2.1.0");
         assert_eq!(vm.window_title, "Project Engage — SERVICE OFFLINE");
     }
 

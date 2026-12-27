@@ -8,7 +8,7 @@ Builds all Project Engage release artifacts into dist/.
 2. Builds the excluded installer crate in release mode. The installer embeds
    the workspace release binaries with include_bytes!, so it must build after
    them.
-3. Asserts every engage crate version is 2.0.0.
+3. Asserts every engage crate version is 2.1.0.
 4. Copies the four dist artifacts:
      dist\ProjectEngage.exe         (tray UI, from engage-ui.exe)
      dist\engage-service.exe        (Windows service)
@@ -23,7 +23,7 @@ Set-StrictMode -Version Latest
 $root = $PSScriptRoot
 Set-Location $root
 
-$expectedVersion = '2.0.0'
+$expectedVersion = '2.1.0'
 
 function Test-ExitCode {
     param([int]$Code, [string]$What)
